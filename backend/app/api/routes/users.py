@@ -1,30 +1,35 @@
-"""用户管理路由（admin / teacher 账号）。
+"""教职工账号管理路由（仅管理员）。
 
-提供前端用户管理页所需的全量 CRUD 与批量创建：
-
-* ``GET /users`` —— 列出全部 admin / teacher 用户（管理员可见）。
-* ``POST /users`` —— 创建用户（密码留空则默认 ``minglog666``）。
-* ``PUT /users/{user_id}`` —— 更新用户。
-* ``DELETE /users/{user_id}`` —— 删除用户。
-* ``POST /users/batch`` —— 批量创建用户，返回成功数与逐条失败明细。
-
-角色门控：均要求 admin 已认证（用户管理为管理员职能）。
+读响应永不含密码。创建和批量创建必须为每一行显式提供独立初始密码（至少 6 位）；
+编辑时密码留空表示保留原值，非空则重新生成 Argon2id 哈希。最后一位管理员和在用
+教师受删除/角色变更保护。
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.api.deps import require_roles
-from app.api.deps import get_repository
+from app.api.deps import (
+    CurrentUser,
+    get_auth_service,
+    get_repository,
+    now_provider,
+    require_roles,
+)
 from app.api.errors import http_exception_for
 from app.api.serializers import serialize_user
 from app.core.errors import ErrorCode
-from app.core.validators import DEFAULT_PASSWORD, validate_email, validate_required
+from app.core.validators import validate_email, validate_required
+from app.db_constraints import DatabaseConstraintConflict
 from app.repository import Repository
+from app.services.auth_service import AuthService
+from app.services.password_service import hash_password, password_validation_error
+from app.services.shared_auth_state import SharedAuthState, to_epoch_seconds
 
 __all__ = ["router"]
 
@@ -38,7 +43,10 @@ class UserPayload(BaseModel):
     account: str = Field(..., description="登录账号（系统内唯一）")
     name: str = Field(default="", description="姓名")
     email: str = Field(..., description="邮箱（必填）")
-    password: str = Field(default="", description="密码，留空默认 minglog666")
+    password: str = Field(
+        default="",
+        description="初始密码（创建必填，至少 6 位）；编辑留空表示不修改",
+    )
 
 
 class BatchCreateRequest(BaseModel):
@@ -56,19 +64,72 @@ class BatchResultResponse(BaseModel):
     failures: list[BatchFailureModel] = Field(default_factory=list)
 
 
-def _validate_payload(repo: Repository, body: UserPayload, *, exclude_id: Optional[str] = None) -> Optional[ErrorCode]:
-    if not validate_required(body.role) or not validate_required(body.account):
-        return ErrorCode.MISSING_REQUIRED_FIELD
-    if body.role not in _MANAGED_ROLES:
-        return ErrorCode.INVALID_ROLE
-    # 邮箱为必填项。
-    if not validate_required(body.email):
-        return ErrorCode.MISSING_REQUIRED_FIELD
-    if not validate_email(body.email).ok:
-        return ErrorCode.INVALID_EMAIL_FORMAT
-    if repo.account_exists(body.account, exclude_id=exclude_id):
-        return ErrorCode.DUPLICATE_ACCOUNT
+class ResetPasswordRequest(BaseModel):
+    newPassword: str = Field(..., description="新密码（至少 6 位）")
+
+
+class ResetPasswordResponse(BaseModel):
+    status: str = Field(default="ok")
+    revokedSessions: int = Field(default=0, description="被撤销的旧会话数")
+    access_token: Optional[str] = Field(
+        default=None,
+        description="当管理员重置自身密码时返回的新会话令牌，用于当前设备无缝续期",
+    )
+
+
+def _payload_error(
+    repo: Repository,
+    body: UserPayload,
+    *,
+    exclude_id: Optional[str] = None,
+    require_password: bool,
+) -> Optional[str]:
+    role = body.role.strip().lower()
+    account = body.account.strip()
+    name = body.name.strip()
+    email = body.email.strip()
+    if not validate_required(role) or not validate_required(account):
+        return ErrorCode.MISSING_REQUIRED_FIELD.value
+    if role not in _MANAGED_ROLES:
+        return ErrorCode.INVALID_ROLE.value
+    if len(account) > 64 or len(name) > 64:
+        return ErrorCode.FIELD_TOO_LONG.value
+    if not validate_required(email):
+        return ErrorCode.MISSING_REQUIRED_FIELD.value
+    if len(email) > 254 or not validate_email(email).ok:
+        return ErrorCode.INVALID_EMAIL_FORMAT.value
+    # Staff accounts and student numbers are separate login namespaces, so a
+    # student may legitimately use the same text as an administrator/teacher.
+    if repo.account_exists(account, exclude_id=exclude_id):
+        return ErrorCode.DUPLICATE_ACCOUNT.value
+    if repo.email_exists(email, exclude_id=exclude_id):
+        return "邮箱已被其他账号使用"
+    if require_password or body.password != "":
+        password_error = password_validation_error(body.password)
+        if password_error is not None:
+            return password_error
     return None
+
+
+def _raise_payload_error(reason: str) -> None:
+    try:
+        code = ErrorCode(reason)
+    except ValueError:
+        raise http_exception_for(ErrorCode.MISSING_REQUIRED_FIELD, message=reason)
+    raise http_exception_for(code)
+
+
+def _protect_account_change(
+    repo: Repository, user, *, new_role: str
+) -> None:
+    if user.role == "admin" and new_role != "admin" and repo.admin_count(exclude_id=user.id) == 0:
+        raise http_exception_for(
+            ErrorCode.FORBIDDEN, message="不能移除系统最后一位管理员"
+        )
+    if user.role == "teacher" and new_role != "teacher" and repo.teacher_is_in_use(user.id):
+        raise http_exception_for(
+            ErrorCode.FORBIDDEN, message="该教师仍负责班级或课程，请先移交"
+        )
 
 
 @router.get("", summary="用户列表")
@@ -86,18 +147,21 @@ def create_user(
     _user=Depends(require_roles("admin")),
     repository: Repository = Depends(get_repository),
 ) -> dict[str, Any]:
-    error = _validate_payload(repository, body)
+    error = _payload_error(repository, body, require_password=True)
     if error is not None:
-        raise http_exception_for(error)
-    password = body.password.strip() or DEFAULT_PASSWORD
-    with repository.transaction():
-        user = repository.create_user(
-            role=body.role,
-            account=body.account.strip(),
-            name=body.name.strip(),
-            email=body.email.strip(),
-            password=password,
-        )
+        _raise_payload_error(error)
+    password_hash = hash_password(body.password)
+    try:
+        with repository.transaction():
+            user = repository.create_user(
+                role=body.role.strip().lower(),
+                account=body.account.strip(),
+                name=body.name.strip(),
+                email=body.email.strip(),
+                password=password_hash,
+            )
+    except DatabaseConstraintConflict as error:
+        raise http_exception_for(error.error_code) from error
     return serialize_user(user)
 
 
@@ -111,17 +175,26 @@ def update_user(
     user = repository.get_user(user_id)
     if user is None or user.role not in _MANAGED_ROLES:
         raise http_exception_for(ErrorCode.MISSING_REQUIRED_FIELD, message="用户不存在")
-    error = _validate_payload(repository, body, exclude_id=user_id)
+    error = _payload_error(
+        repository, body, exclude_id=user_id, require_password=False
+    )
     if error is not None:
-        raise http_exception_for(error)
-    with repository.transaction():
-        user.role = body.role
-        user.account = body.account.strip()
-        user.name = body.name.strip()
-        user.email = body.email.strip()
-        # 密码留空时保留原密码；否则更新。
-        if body.password.strip():
-            user.password = body.password.strip()
+        _raise_payload_error(error)
+    new_role = body.role.strip().lower()
+    _protect_account_change(repository, user, new_role=new_role)
+    password_hash = hash_password(body.password) if body.password != "" else None
+    try:
+        with repository.transaction():
+            repository.update_staff_user(
+                user.id,
+                role=new_role,
+                account=body.account.strip(),
+                name=body.name.strip(),
+                email=body.email.strip(),
+                password=password_hash,
+            )
+    except DatabaseConstraintConflict as error:
+        raise http_exception_for(error.error_code) from error
     return serialize_user(user)
 
 
@@ -131,9 +204,63 @@ def delete_user(
     _user=Depends(require_roles("admin")),
     repository: Repository = Depends(get_repository),
 ) -> dict[str, str]:
+    user = repository.get_user(user_id)
+    if user is None:
+        raise http_exception_for(ErrorCode.MISSING_REQUIRED_FIELD, message="用户不存在")
+    if user.role == "admin" and repository.admin_count(exclude_id=user.id) == 0:
+        raise http_exception_for(
+            ErrorCode.FORBIDDEN, message="不能删除系统最后一位管理员"
+        )
+    if user.role == "teacher" and repository.teacher_is_in_use(user.id):
+        raise http_exception_for(
+            ErrorCode.FORBIDDEN, message="该教师仍负责班级或课程，请先移交"
+        )
     with repository.transaction():
         repository.delete_user(user_id)
     return {"status": "ok"}
+
+
+@router.post(
+    "/{user_id}/reset-password",
+    response_model=ResetPasswordResponse,
+    summary="管理员重置教职工密码",
+)
+def reset_user_password(
+    user_id: str,
+    body: ResetPasswordRequest,
+    request: Request,
+    current: CurrentUser = Depends(require_roles("admin")),
+    repository: Repository = Depends(get_repository),
+    auth_service: AuthService = Depends(get_auth_service),
+    now: datetime = Depends(now_provider),
+) -> ResetPasswordResponse:
+    user = repository.get_user(user_id)
+    if user is None or user.role not in _MANAGED_ROLES:
+        raise http_exception_for(ErrorCode.MISSING_REQUIRED_FIELD, message="用户不存在")
+    password_error = password_validation_error(body.newPassword)
+    if password_error is not None:
+        raise http_exception_for(
+            ErrorCode.MISSING_REQUIRED_FIELD, message=password_error
+        )
+    password_hash = hash_password(body.newPassword)
+    epoch_now = to_epoch_seconds(now)
+    state = SharedAuthState(repository.session, secret_key=auth_service.secret_key)
+    new_token: Optional[str] = None
+    with repository.transaction():
+        user.password = password_hash
+        revoked = state.revoke_all_sessions(user_id=user.id, now=epoch_now)
+        if user.id == current.user_id:
+            new_token = auth_service.issue_session_for_user(
+                user,
+                now,
+                user_agent=request.headers.get("user-agent", "")[:512],
+                commit=False,
+            )
+    return ResetPasswordResponse(
+        status="ok",
+        revokedSessions=revoked,
+        access_token=new_token,
+    )
 
 
 @router.post("/batch", response_model=BatchResultResponse, summary="批量创建用户")
@@ -147,24 +274,30 @@ def batch_create_users(
 
     failures: list[BatchFailureModel] = []
     success = 0
-    seen_accounts: set[str] = set()
-    with repository.transaction():
-        for index, rec in enumerate(body.records):
-            error = _validate_payload(repository, rec)
-            if error is None and rec.account.strip() in seen_accounts:
-                error = ErrorCode.DUPLICATE_ACCOUNT
-            if error is not None:
-                failures.append(BatchFailureModel(row_id=index, reason=error.value))
-                continue
-            repository.create_user(
-                role=rec.role,
-                account=rec.account.strip(),
-                name=rec.name.strip(),
-                email=rec.email.strip(),
-                password=rec.password.strip() or DEFAULT_PASSWORD,
+    for index, rec in enumerate(body.records):
+        error = _payload_error(repository, rec, require_password=True)
+        if error is not None:
+            failures.append(BatchFailureModel(row_id=index, reason=error))
+            continue
+        try:
+            password_hash = hash_password(rec.password)
+            with repository.transaction():
+                repository.create_user(
+                    role=rec.role.strip().lower(),
+                    account=rec.account.strip(),
+                    name=rec.name.strip(),
+                    email=rec.email.strip(),
+                    password=password_hash,
+                )
+        except DatabaseConstraintConflict as error:
+            failures.append(
+                BatchFailureModel(row_id=index, reason=error.error_code.value)
             )
-            seen_accounts.add(rec.account.strip())
-            success += 1
+            continue
+        except SQLAlchemyError:
+            failures.append(BatchFailureModel(row_id=index, reason="保存失败"))
+            continue
+        success += 1
     return BatchResultResponse(
         success_count=success, failure_count=len(failures), failures=failures
     )
