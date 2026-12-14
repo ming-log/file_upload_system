@@ -1,11 +1,13 @@
-import { ReactNode } from 'react';
+import { type ReactNode, useCallback, useState } from 'react';
 import {
-  Users, LayoutDashboard, GraduationCap, BookCopy,
-  FileText, ClipboardList, LogOut, ChevronRight, Menu, X
+  Users, GraduationCap, BookCopy, FileText, ClipboardList,
+  LogOut, Menu, X,
 } from 'lucide-react';
-import { useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import { motion } from 'motion/react';
 import { useApp } from '../context';
 import type { Page } from '../types';
+import { SPRING_SNAPPY } from './ui/motion-primitives';
 
 interface NavItem {
   label: string;
@@ -14,25 +16,30 @@ interface NavItem {
 }
 
 const adminNav: NavItem[] = [
-  { label: '用户管理', page: 'users', icon: <Users className="w-4 h-4" /> },
-  { label: '班级管理', page: 'classes', icon: <GraduationCap className="w-4 h-4" /> },
-  { label: '课程管理', page: 'courses', icon: <BookCopy className="w-4 h-4" /> },
-  { label: '作业管理', page: 'assignments', icon: <ClipboardList className="w-4 h-4" /> },
+  { label: '用户管理', page: 'users', icon: <Users className="h-4 w-4" aria-hidden="true" /> },
+  { label: '班级管理', page: 'classes', icon: <GraduationCap className="h-4 w-4" aria-hidden="true" /> },
+  { label: '课程管理', page: 'courses', icon: <BookCopy className="h-4 w-4" aria-hidden="true" /> },
+  { label: '作业管理', page: 'assignments', icon: <ClipboardList className="h-4 w-4" aria-hidden="true" /> },
 ];
 
 const teacherNav: NavItem[] = [
-  { label: '班级管理', page: 'classes', icon: <GraduationCap className="w-4 h-4" /> },
-  { label: '课程管理', page: 'courses', icon: <BookCopy className="w-4 h-4" /> },
-  { label: '作业管理', page: 'assignments', icon: <ClipboardList className="w-4 h-4" /> },
+  { label: '班级管理', page: 'classes', icon: <GraduationCap className="h-4 w-4" aria-hidden="true" /> },
+  { label: '课程管理', page: 'courses', icon: <BookCopy className="h-4 w-4" aria-hidden="true" /> },
+  { label: '作业管理', page: 'assignments', icon: <ClipboardList className="h-4 w-4" aria-hidden="true" /> },
 ];
 
 const studentNav: NavItem[] = [
-  { label: '我的作业', page: 'my-assignments', icon: <FileText className="w-4 h-4" /> },
+  { label: '我的作业', page: 'my-assignments', icon: <FileText className="h-4 w-4" aria-hidden="true" /> },
 ];
 
 export function Layout({ children }: { children: ReactNode }) {
   const { currentUser, currentPage, navigate, logout } = useApp();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const handleNavigate = useCallback((page: Page) => {
+    navigate(page);
+    setSidebarOpen(false);
+  }, [navigate]);
 
   if (!currentUser) return null;
 
@@ -45,75 +52,123 @@ export function Layout({ children }: { children: ReactNode }) {
     currentUser.role === 'admin' ? '管理员' :
     currentUser.role === 'teacher' ? '教师' : '学生';
 
-  const roleColor =
-    currentUser.role === 'admin' ? 'bg-purple-100 text-purple-700' :
-    currentUser.role === 'teacher' ? 'bg-blue-100 text-blue-700' :
-    'bg-green-100 text-green-700';
+  const roleDotColor =
+    currentUser.role === 'admin' ? 'bg-[#3370FF]' :
+    currentUser.role === 'teacher' ? 'bg-[#34C724]' :
+    'bg-[#8F959E]';
 
-  const Sidebar = () => (
-    <div className="flex flex-col h-full">
-      {/* Logo */}
-      <div className="px-6 py-5 border-b border-gray-100">
+  const renderSidebar = (pillPrefix: string) => (
+    <div className="flex h-full flex-col bg-[#F5F6F7]">
+      <div className="px-5 pb-4 pt-5">
         <div className="flex items-center gap-3">
-          <div className="w-8 h-8 bg-white rounded-lg flex items-center justify-center flex-shrink-0 overflow-hidden border border-gray-100">
-            <img src="/logo.png" alt="LOGO" className="w-full h-full object-contain" />
+          <div className="h-10 w-10 flex-shrink-0 overflow-hidden rounded-lg border border-[#DEE0E3] bg-white">
+            <img src="/logo-128.webp" alt="" className="h-full w-full object-contain" />
           </div>
-          <div>
-            <p className="text-sm text-gray-900 leading-tight">作业提交系统</p>
-            <p className="text-xs text-gray-400">Assignment System</p>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold leading-tight text-[#1F2329]">作业提交系统</p>
+            <p className="mt-1 text-xs text-[#8F959E]">教学管理</p>
           </div>
         </div>
       </div>
 
-      {/* Nav */}
-      <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4" aria-label="主导航">
         {navItems.map(item => {
-          const active = currentPage === item.page ||
-            (item.page === 'classes' && currentPage === 'class-detail');
+          const active = currentPage === item.page
+            || (item.page === 'classes' && currentPage === 'class-detail');
           return (
-            <button
+            <motion.button
               key={item.page}
-              onClick={() => { navigate(item.page); setSidebarOpen(false); }}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-all ${
+              type="button"
+              onClick={() => handleNavigate(item.page)}
+              aria-current={active ? 'page' : undefined}
+              whileHover={{ x: active ? 1 : 2 }}
+              whileTap={{ scale: 0.985 }}
+              transition={SPRING_SNAPPY}
+              className={`relative flex min-h-10 w-full items-center gap-3 overflow-hidden rounded-md px-3 py-2.5 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370FF]/20 ${
                 active
-                  ? 'bg-blue-50 text-blue-700 font-medium'
-                  : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+                  ? 'font-medium text-[#3370FF]'
+                  : 'text-[#646A73] hover:bg-[#F2F3F5] hover:text-[#1F2329]'
               }`}
             >
-              {item.icon}
-              {item.label}
-              {active && <ChevronRight className="w-3.5 h-3.5 ml-auto" />}
-            </button>
+              {active && (
+                <>
+                  <motion.span
+                    layoutId={`${pillPrefix}-pill`}
+                    className="absolute inset-0 rounded-md bg-[#E8F0FF]"
+                    transition={SPRING_SNAPPY}
+                    aria-hidden="true"
+                  />
+                  <motion.span
+                    layoutId={`${pillPrefix}-bar`}
+                    className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[#3370FF]"
+                    transition={SPRING_SNAPPY}
+                    aria-hidden="true"
+                  />
+                </>
+              )}
+              <motion.span
+                className="relative z-10 inline-flex"
+                animate={{ x: active ? 1 : 0 }}
+                whileHover={{ rotate: -3 }}
+                transition={SPRING_SNAPPY}
+                aria-hidden="true"
+              >
+                {item.icon}
+              </motion.span>
+              <span className="relative z-10">{item.label}</span>
+            </motion.button>
           );
         })}
       </nav>
 
-      {/* User */}
-      <div className="px-3 py-4 border-t border-gray-100">
-        <button
-          onClick={() => { navigate('profile'); setSidebarOpen(false); }}
-          className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg mb-2 transition-colors text-left ${
-            currentPage === 'profile' ? 'bg-blue-50' : 'bg-gray-50 hover:bg-gray-100'
-          }`}
-          title="个人中心"
+      <div className="mt-auto border-t border-[#EFF0F1] px-3 pb-4 pt-3">
+        <motion.button
+          type="button"
+          onClick={() => handleNavigate('profile')}
+          aria-current={currentPage === 'profile' ? 'page' : undefined}
+          whileHover={{ x: 1 }}
+          whileTap={{ scale: 0.985 }}
+          transition={SPRING_SNAPPY}
+          className="relative mb-1 flex min-h-12 w-full items-center gap-3 overflow-hidden rounded-md px-3 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370FF]/20 hover:bg-[#F2F3F5]"
+          aria-label={`打开${currentUser.name || '当前用户'}的个人中心`}
         >
-          <div className="w-8 h-8 bg-blue-600 rounded-full flex items-center justify-center text-white text-xs flex-shrink-0 overflow-hidden">
+          {currentPage === 'profile' && (
+            <>
+              <motion.span
+                layoutId={`${pillPrefix}-pill`}
+                className="absolute inset-0 rounded-md bg-[#E8F0FF]"
+                transition={SPRING_SNAPPY}
+                aria-hidden="true"
+              />
+              <motion.span
+                layoutId={`${pillPrefix}-bar`}
+                className="absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[#3370FF]"
+                transition={SPRING_SNAPPY}
+                aria-hidden="true"
+              />
+            </>
+          )}
+          <span className="relative z-10 flex h-9 w-9 flex-shrink-0 items-center justify-center overflow-hidden rounded-full bg-[#3370FF] text-xs text-white">
             {currentUser.avatar ? (
-              <img src={currentUser.avatar} alt="头像" className="w-full h-full object-cover" />
+              <img src={currentUser.avatar} alt="" className="h-full w-full object-cover" />
             ) : (
-              currentUser.name.charAt(0)
+              (currentUser.name || currentUser.account || '?').charAt(0)
             )}
-          </div>
-          <div className="flex-1 min-w-0">
-            <p className="text-sm text-gray-900 truncate">{currentUser.name}</p>
-            <span className={`text-xs px-1.5 py-0.5 rounded ${roleColor}`}>{roleLabel}</span>
-          </div>
-        </button>
+          </span>
+          <span className="relative z-10 min-w-0 flex-1">
+            <span className="block truncate text-sm font-medium text-[#1F2329]">{currentUser.name || currentUser.account}</span>
+            <span className="mt-0.5 inline-flex items-center gap-1.5 text-xs text-[#646A73]"><span className={`flat-status-dot ${roleDotColor}`} aria-hidden="true" />{roleLabel}</span>
+          </span>
+        </motion.button>
         <button
-          onClick={logout}
-          className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-gray-500 hover:text-red-600 hover:bg-red-50 transition-colors"
+          type="button"
+          onClick={() => {
+            setSidebarOpen(false);
+            logout();
+          }}
+          className="flex min-h-10 w-full items-center gap-2 rounded-md px-3 py-2 text-sm text-[#646A73] transition-colors hover:bg-[#F2F3F5] hover:text-[#C92A2A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370FF]/20"
         >
-          <LogOut className="w-4 h-4" />
+          <LogOut className="h-4 w-4" aria-hidden="true" />
           退出登录
         </button>
       </div>
@@ -121,45 +176,52 @@ export function Layout({ children }: { children: ReactNode }) {
   );
 
   return (
-    <div className="flex h-screen bg-gray-50 overflow-hidden">
-      {/* Desktop sidebar */}
-      <aside className="hidden md:flex w-60 flex-col bg-white border-r border-gray-100 flex-shrink-0">
-        <Sidebar />
+    <div className="flex h-screen overflow-hidden bg-white">
+      <aside className="hidden w-56 flex-shrink-0 flex-col border-r border-[#DEE0E3] bg-[#F5F6F7] md:flex" aria-label="侧边栏">
+        {renderSidebar('desktop-nav')}
       </aside>
 
-      {/* Mobile sidebar overlay */}
-      {sidebarOpen && (
-        <div className="md:hidden fixed inset-0 z-40 flex">
-          <div className="fixed inset-0 bg-black/40" onClick={() => setSidebarOpen(false)} />
-          <aside className="relative z-50 w-64 bg-white flex flex-col shadow-xl">
-            <button
-              onClick={() => setSidebarOpen(false)}
-              className="absolute top-4 right-4 p-1 rounded-lg hover:bg-gray-100"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <Sidebar />
-          </aside>
-        </div>
-      )}
+      <Dialog.Root open={sidebarOpen} onOpenChange={setSidebarOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="flat-dialog-overlay fixed inset-0 z-40 bg-[#1F2329]/35 md:hidden" />
+          <Dialog.Content className="flat-drawer fixed inset-y-0 left-0 z-50 flex w-[min(14rem,88vw)] flex-col rounded-r-[10px] border-r border-[#DEE0E3] bg-[#F5F6F7] shadow-[0_12px_32px_rgba(31,35,41,0.14)] outline-none md:hidden">
+            <Dialog.Title className="sr-only">主导航菜单</Dialog.Title>
+            <Dialog.Description className="sr-only">选择页面或退出登录</Dialog.Description>
+            <Dialog.Close asChild>
+              <button
+                type="button"
+                className="absolute right-3 top-3 z-10 flex h-10 w-10 items-center justify-center rounded-md text-[#646A73] hover:bg-[#F2F3F5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370FF]/20"
+                aria-label="关闭导航菜单"
+              >
+                <X className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </Dialog.Close>
+            {renderSidebar('mobile-nav')}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
-      {/* Main */}
-      <div className="flex-1 flex flex-col overflow-hidden">
-        {/* Mobile header */}
-        <header className="md:hidden flex items-center gap-3 px-4 py-3 bg-white border-b border-gray-100">
-          <button onClick={() => setSidebarOpen(true)} className="p-1.5 rounded-lg hover:bg-gray-100">
-            <Menu className="w-5 h-5" />
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex items-center gap-2 border-b border-[#DEE0E3] bg-white px-3 py-2 md:hidden">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            className="flex h-10 w-10 items-center justify-center rounded-md text-[#646A73] hover:bg-[#F2F3F5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370FF]/20"
+            aria-label="打开导航菜单"
+            aria-expanded={sidebarOpen}
+          >
+            <Menu className="h-5 w-5" aria-hidden="true" />
           </button>
-          <div className="flex items-center gap-2">
-            <img src="/logo.png" alt="LOGO" className="w-6 h-6 object-contain" />
-            <span className="text-gray-900 text-sm">作业提交系统</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <img src="/logo-128.webp" alt="" className="h-7 w-7 object-contain" />
+            <span className="truncate text-sm font-semibold text-[#1F2329]">作业提交系统</span>
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto">
-          {children}
-          <footer className="py-4 text-center text-xs text-gray-400 border-t border-gray-100 mt-2">
-            © {new Date().getFullYear()} 作业提交系统 · Designed &amp; Developed by minglog
+        <main id="main-content" className="flex min-h-full flex-1 flex-col overflow-y-auto bg-white">
+          <div className="w-full flex-1">{children}</div>
+          <footer className="mt-auto border-t border-[#EFF0F1] bg-white px-4 py-4 text-center text-xs text-[#8F959E]">
+            © {new Date().getFullYear()} 作业提交系统
           </footer>
         </main>
       </div>

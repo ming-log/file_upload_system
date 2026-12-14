@@ -4,8 +4,11 @@
   "version": "0.0.1",
   "type": "module",
   "scripts": {
+    "dev": "vite",
     "build": "vite build",
-    "dev": "vite"
+    "test": "find src tests -type f -name '*.test.mjs' -print0 | xargs -0 node --import tsx --test",
+    "typecheck": "tsc -p tsconfig.json",
+    "check": "pnpm test && pnpm typecheck && pnpm build"
   },
   "dependencies": {
     "@emotion/react": "11.14.0",
@@ -67,8 +70,13 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.12",
+    "@types/node": "20.19.43",
+    "@types/react": "18.3.32",
+    "@types/react-dom": "18.3.7",
     "@vitejs/plugin-react": "4.7.0",
     "tailwindcss": "4.1.12",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3",
     "vite": "6.3.5"
   },
   "peerDependencies": {
@@ -87,5 +95,8 @@
     "overrides": {
       "vite": "6.3.5"
     }
+  },
+  "engines": {
+    "node": ">=20.0.0"
   }
 }

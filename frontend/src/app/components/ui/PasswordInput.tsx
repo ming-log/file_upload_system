@@ -1,7 +1,9 @@
-import { useState } from 'react';
+import { type Ref, useState } from 'react';
 import { Lock, Eye, EyeOff } from 'lucide-react';
 
 interface PasswordInputProps {
+  id?: string;
+  name?: string;
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
@@ -10,13 +12,19 @@ interface PasswordInputProps {
   withIcon?: boolean;
   autoComplete?: string;
   disabled?: boolean;
+  required?: boolean;
+  'aria-invalid'?: boolean;
+  'aria-describedby'?: string;
   onFocus?: () => void;
   onBlur?: () => void;
   onVisibleChange?: (visible: boolean) => void;
+  inputRef?: Ref<HTMLInputElement>;
 }
 
 // 统一的密码输入框：左侧锁图标（可选），右侧「显示/隐藏明文」切换按钮。
 export function PasswordInput({
+  id,
+  name,
   value,
   onChange,
   placeholder = '请输入密码',
@@ -24,26 +32,37 @@ export function PasswordInput({
   withIcon = true,
   autoComplete = 'off',
   disabled = false,
+  required = false,
+  'aria-invalid': ariaInvalid,
+  'aria-describedby': ariaDescribedBy,
   onFocus,
   onBlur,
   onVisibleChange,
+  inputRef,
 }: PasswordInputProps) {
   const [visible, setVisible] = useState(false);
   const base = withIcon
-    ? 'w-full pl-10 pr-10 py-2.5 border border-gray-200 rounded-lg bg-gray-50 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all text-gray-900'
-    : 'w-full px-3 pr-10 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500';
+    ? 'flat-input pl-10 pr-12'
+    : 'flat-input pr-12';
+
   return (
     <div className="relative">
       {withIcon && (
-        <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+        <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8F959E]" aria-hidden="true" />
       )}
       <input
+        ref={inputRef}
+        id={id}
+        name={name}
         type={visible ? 'text' : 'password'}
         value={value}
-        onChange={e => onChange(e.target.value)}
+        onChange={event => onChange(event.target.value)}
         placeholder={placeholder}
         autoComplete={autoComplete}
         disabled={disabled}
+        required={required}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
         onFocus={onFocus}
         onBlur={onBlur}
         className={className || base}
@@ -51,17 +70,20 @@ export function PasswordInput({
       <button
         type="button"
         onClick={() => {
-          setVisible(v => {
-            const next = !v;
+          setVisible(current => {
+            const next = !current;
             onVisibleChange?.(next);
             return next;
           });
         }}
-        tabIndex={-1}
-        title={visible ? '隐藏密码' : '显示密码'}
-        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600 transition-colors"
+        disabled={disabled}
+        aria-label={visible ? '隐藏密码' : '显示密码'}
+        aria-pressed={visible}
+        className="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-md text-[#8F959E] transition-colors hover:bg-[#F2F3F5] hover:text-[#1F2329] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3370FF]/20 disabled:cursor-not-allowed"
       >
-        {visible ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+        {visible
+          ? <EyeOff className="h-4 w-4" aria-hidden="true" />
+          : <Eye className="h-4 w-4" aria-hidden="true" />}
       </button>
     </div>
   );

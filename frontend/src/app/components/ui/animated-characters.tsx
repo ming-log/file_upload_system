@@ -1,4 +1,52 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import {
+  useEffect, useLayoutEffect, useRef, useState, type RefObject,
+} from 'react';
+
+interface Pointer { x: number; y: number }
+interface Box { left: number; top: number; width: number; height: number }
+
+function useElementBox(ref: RefObject<HTMLElement | null>): Box {
+  const [box, setBox] = useState<Box>({ left: 0, top: 0, width: 0, height: 0 });
+
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const measure = () => {
+      const rect = element.getBoundingClientRect();
+      setBox({ left: rect.left, top: rect.top, width: rect.width, height: rect.height });
+    };
+    measure();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    observer?.observe(element);
+    window.addEventListener('resize', measure, { passive: true });
+    window.addEventListener('scroll', measure, { passive: true, capture: true });
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('scroll', measure, { capture: true });
+    };
+  }, [ref]);
+
+  return box;
+}
+
+function eyePosition(
+  box: Box,
+  pointer: Pointer,
+  maxDistance: number,
+  forceX?: number,
+  forceY?: number,
+): Pointer {
+  if (forceX !== undefined && forceY !== undefined) return { x: forceX, y: forceY };
+  if (box.width === 0 || box.height === 0) return { x: 0, y: 0 };
+  const centerX = box.left + box.width / 2;
+  const centerY = box.top + box.height / 2;
+  const deltaX = pointer.x - centerX;
+  const deltaY = pointer.y - centerY;
+  const distance = Math.min(Math.hypot(deltaX, deltaY), maxDistance);
+  const angle = Math.atan2(deltaY, deltaX);
+  return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance };
+}
 
 interface PupilProps {
   size?: number;
@@ -6,6 +54,7 @@ interface PupilProps {
   pupilColor?: string;
   forceLookX?: number;
   forceLookY?: number;
+  pointer: Pointer;
 }
 
 export const Pupil = ({
@@ -14,50 +63,21 @@ export const Pupil = ({
   pupilColor = 'black',
   forceLookX,
   forceLookY,
+  pointer,
 }: PupilProps) => {
-  const [mouseX, setMouseX] = useState(0);
-  const [mouseY, setMouseY] = useState(0);
-  const pupilRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      setMouseX(e.clientX);
-      setMouseY(e.clientY);
-    };
-
-    window.addEventListener('mousemove', handleMouseMove);
-    return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, []);
-
-  const calculatePupilPosition = () => {
-    if (!pupilRef.current) return { x: 0, y: 0 };
-    if (forceLookX !== undefined && forceLookY !== undefined) {
-      return { x: forceLookX, y: forceLookY };
-    }
-
-    const pupil = pupilRef.current.getBoundingClientRect();
-    const pupilCenterX = pupil.left + pupil.width / 2;
-    const pupilCenterY = pupil.top + pupil.height / 2;
-    const deltaX = mouseX - pupilCenterX;
-    const deltaY = mouseY - pupilCenterY;
-    const distance = Math.min(Math.sqrt(deltaX ** 2 + deltaY ** 2), maxDistance);
-    const angle = Math.atan2(deltaY, deltaX);
-
-    return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance };
-  };
-
-  const pupilPosition = calculatePupilPosition();
+  const ref = useRef<HTMLDivElement>(null);
+  const box = useElementBox(ref);
+  const position = eyePosition(box, pointer, maxDistance, forceLookX, forceLookY);
 
   return (
     <div
-      ref={pupilRef}
-      className="rounded-full"
+      ref={ref}
+      className="rounded-full motion-safe:transition-transform motion-safe:duration-100 motion-safe:ease-out"
       style={{
         width: `${size}px`,
         height: `${size}px`,
         backgroundColor: pupilColor,
-        transform: `translate(${pupilPosition.x}px, ${pupilPosition.y}px)`,
-        transition: 'transform 0.1s ease-out',
+        transform: `translate(${position.x}px, ${position.y}px)`,
       }}
     />
   );
@@ -72,6 +92,7 @@ interface EyeBallProps {
   isBlinking?: boolean;
   forceLookX?: number;
   forceLookY?: number;
+  pointer: Pointer;
 }
 
 export const EyeBall = ({
@@ -83,60 +104,30 @@ export const EyeBall = ({
   isBlinking = false,
   forceLookX,
   forceLookY,
+  pointer,
 }: EyeBallProps) => {
-  const [mouseX, setMouseX] = useState(0);
-  const [mouseY, setMouseY] = useState(0);
-  const eyeRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      setMouseX(e.clientX);
-      setMouseY(e.clientY);
-    };
-
-    window.addEventListener('mousemove', handleMouseMove);
-    return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, []);
-
-  const calculatePupilPosition = () => {
-    if (!eyeRef.current) return { x: 0, y: 0 };
-    if (forceLookX !== undefined && forceLookY !== undefined) {
-      return { x: forceLookX, y: forceLookY };
-    }
-
-    const eye = eyeRef.current.getBoundingClientRect();
-    const eyeCenterX = eye.left + eye.width / 2;
-    const eyeCenterY = eye.top + eye.height / 2;
-    const deltaX = mouseX - eyeCenterX;
-    const deltaY = mouseY - eyeCenterY;
-    const distance = Math.min(Math.sqrt(deltaX ** 2 + deltaY ** 2), maxDistance);
-    const angle = Math.atan2(deltaY, deltaX);
-
-    return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance };
-  };
-
-  const pupilPosition = calculatePupilPosition();
+  const ref = useRef<HTMLDivElement>(null);
+  const box = useElementBox(ref);
+  const position = eyePosition(box, pointer, maxDistance, forceLookX, forceLookY);
 
   return (
     <div
-      ref={eyeRef}
-      className="flex items-center justify-center rounded-full transition-all duration-150"
+      ref={ref}
+      className="flex items-center justify-center overflow-hidden rounded-full motion-safe:transition-all motion-safe:duration-150"
       style={{
         width: `${size}px`,
         height: isBlinking ? '2px' : `${size}px`,
         backgroundColor: eyeColor,
-        overflow: 'hidden',
       }}
     >
       {!isBlinking && (
         <div
-          className="rounded-full"
+          className="rounded-full motion-safe:transition-transform motion-safe:duration-100 motion-safe:ease-out"
           style={{
             width: `${pupilSize}px`,
             height: `${pupilSize}px`,
             backgroundColor: pupilColor,
-            transform: `translate(${pupilPosition.x}px, ${pupilPosition.y}px)`,
-            transition: 'transform 0.1s ease-out',
+            transform: `translate(${position.x}px, ${position.y}px)`,
           }}
         />
       )}
@@ -144,10 +135,157 @@ export const EyeBall = ({
   );
 };
 
+function useEnabledForEffect() {
+  const [enabled, setEnabled] = useState(false);
+
+  useEffect(() => {
+    const desktop = window.matchMedia('(min-width: 1024px)');
+    const finePointer = window.matchMedia('(pointer: fine)');
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const update = () => setEnabled(desktop.matches && finePointer.matches && !reducedMotion.matches);
+    update();
+    desktop.addEventListener('change', update);
+    finePointer.addEventListener('change', update);
+    reducedMotion.addEventListener('change', update);
+    return () => {
+      desktop.removeEventListener('change', update);
+      finePointer.removeEventListener('change', update);
+      reducedMotion.removeEventListener('change', update);
+    };
+  }, []);
+
+  return enabled;
+}
+
+function usePointer(enabled: boolean): Pointer {
+  const [pointer, setPointer] = useState<Pointer>({ x: 0, y: 0 });
+  const pendingRef = useRef<Pointer>({ x: 0, y: 0 });
+  const frameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const handlePointer = (event: PointerEvent) => {
+      if (event.pointerType && event.pointerType !== 'mouse') return;
+      pendingRef.current = { x: event.clientX, y: event.clientY };
+      if (frameRef.current !== null) return;
+      frameRef.current = window.requestAnimationFrame(() => {
+        frameRef.current = null;
+        setPointer(pendingRef.current);
+      });
+    };
+    window.addEventListener('pointermove', handlePointer, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', handlePointer);
+      if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
+    };
+  }, [enabled]);
+
+  return pointer;
+}
+
+function useBlink(enabled: boolean) {
+  const [blinking, setBlinking] = useState(false);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let blinkTimer = 0;
+    let restoreTimer = 0;
+
+    const schedule = () => {
+      window.clearTimeout(blinkTimer);
+      if (document.hidden) return;
+      blinkTimer = window.setTimeout(() => {
+        setBlinking(true);
+        restoreTimer = window.setTimeout(() => {
+          setBlinking(false);
+          schedule();
+        }, 150);
+      }, Math.random() * 4000 + 3000);
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(blinkTimer);
+        window.clearTimeout(restoreTimer);
+        setBlinking(false);
+      } else {
+        schedule();
+      }
+    };
+
+    schedule();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearTimeout(blinkTimer);
+      window.clearTimeout(restoreTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [enabled]);
+
+  return blinking;
+}
+
+function usePeek(enabled: boolean, passwordLength: number, showPassword: boolean) {
+  const [peeking, setPeeking] = useState(false);
+
+  useEffect(() => {
+    if (!enabled || passwordLength <= 0 || !showPassword) {
+      setPeeking(false);
+      return;
+    }
+    let startTimer = 0;
+    let endTimer = 0;
+    const schedule = () => {
+      window.clearTimeout(startTimer);
+      if (document.hidden) return;
+      startTimer = window.setTimeout(() => {
+        setPeeking(true);
+        endTimer = window.setTimeout(() => {
+          setPeeking(false);
+          schedule();
+        }, 750);
+      }, Math.random() * 2600 + 1800);
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(startTimer);
+        window.clearTimeout(endTimer);
+        setPeeking(false);
+      } else {
+        schedule();
+      }
+    };
+    schedule();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearTimeout(startTimer);
+      window.clearTimeout(endTimer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [enabled, passwordLength, showPassword]);
+
+  return peeking;
+}
+
 interface AnimatedCharactersProps {
   isTyping?: boolean;
   showPassword?: boolean;
   passwordLength?: number;
+}
+
+type CharacterRef = RefObject<HTMLDivElement | null>;
+
+function bodyPosition(ref: CharacterRef, pointer: Pointer) {
+  if (!ref.current) return { faceX: 0, faceY: 0, bodySkew: 0 };
+  const rect = ref.current.getBoundingClientRect();
+  const centerX = rect.left + rect.width / 2;
+  const centerY = rect.top + rect.height / 3;
+  const deltaX = pointer.x - centerX;
+  const deltaY = pointer.y - centerY;
+  return {
+    faceX: Math.max(-15, Math.min(15, deltaX / 20)),
+    faceY: Math.max(-10, Math.min(10, deltaY / 30)),
+    bodySkew: Math.max(-6, Math.min(6, -deltaX / 120)),
+  };
 }
 
 export function AnimatedCharacters({
@@ -155,121 +293,51 @@ export function AnimatedCharacters({
   showPassword = false,
   passwordLength = 0,
 }: AnimatedCharactersProps) {
-  const [mouseX, setMouseX] = useState(0);
-  const [mouseY, setMouseY] = useState(0);
-  const [isPurpleBlinking, setIsPurpleBlinking] = useState(false);
-  const [isBlackBlinking, setIsBlackBlinking] = useState(false);
-  const [isLookingAtEachOther, setIsLookingAtEachOther] = useState(false);
-  const [isPurplePeeking, setIsPurplePeeking] = useState(false);
+  const enabled = useEnabledForEffect();
+  const pointer = usePointer(enabled);
+  const purpleBlinking = useBlink(enabled);
+  const blackBlinking = useBlink(enabled);
+  const purplePeeking = usePeek(enabled, passwordLength, showPassword);
+  const [lookingAtEachOther, setLookingAtEachOther] = useState(false);
   const purpleRef = useRef<HTMLDivElement>(null);
   const blackRef = useRef<HTMLDivElement>(null);
   const yellowRef = useRef<HTMLDivElement>(null);
   const orangeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const handleMouseMove = (e: MouseEvent) => {
-      setMouseX(e.clientX);
-      setMouseY(e.clientY);
-    };
-
-    window.addEventListener('mousemove', handleMouseMove);
-    return () => window.removeEventListener('mousemove', handleMouseMove);
-  }, []);
-
-  useEffect(() => {
-    const scheduleBlink = () => {
-      const blinkTimeout = window.setTimeout(() => {
-        setIsPurpleBlinking(true);
-        window.setTimeout(() => {
-          setIsPurpleBlinking(false);
-          scheduleBlink();
-        }, 150);
-      }, Math.random() * 4000 + 3000);
-
-      return blinkTimeout;
-    };
-
-    const timeout = scheduleBlink();
-    return () => window.clearTimeout(timeout);
-  }, []);
-
-  useEffect(() => {
-    const scheduleBlink = () => {
-      const blinkTimeout = window.setTimeout(() => {
-        setIsBlackBlinking(true);
-        window.setTimeout(() => {
-          setIsBlackBlinking(false);
-          scheduleBlink();
-        }, 150);
-      }, Math.random() * 4000 + 3000);
-
-      return blinkTimeout;
-    };
-
-    const timeout = scheduleBlink();
-    return () => window.clearTimeout(timeout);
-  }, []);
-
-  useEffect(() => {
-    if (isTyping) {
-      setIsLookingAtEachOther(true);
-      const timer = window.setTimeout(() => setIsLookingAtEachOther(false), 800);
-      return () => window.clearTimeout(timer);
+    if (!enabled || !isTyping) {
+      setLookingAtEachOther(false);
+      return;
     }
+    setLookingAtEachOther(true);
+    const timer = window.setTimeout(() => setLookingAtEachOther(false), 800);
+    return () => window.clearTimeout(timer);
+  }, [enabled, isTyping]);
 
-    setIsLookingAtEachOther(false);
-  }, [isTyping]);
+  if (!enabled) return null;
 
-  useEffect(() => {
-    if (passwordLength > 0 && showPassword) {
-      const peekInterval = window.setTimeout(() => {
-        setIsPurplePeeking(true);
-        window.setTimeout(() => setIsPurplePeeking(false), 800);
-      }, Math.random() * 3000 + 2000);
-
-      return () => window.clearTimeout(peekInterval);
-    }
-
-    setIsPurplePeeking(false);
-  }, [passwordLength, showPassword, isPurplePeeking]);
-
-  const calculatePosition = (ref: RefObject<HTMLDivElement | null>) => {
-    if (!ref.current) return { faceX: 0, faceY: 0, bodySkew: 0 };
-
-    const rect = ref.current.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const centerY = rect.top + rect.height / 3;
-    const deltaX = mouseX - centerX;
-    const deltaY = mouseY - centerY;
-
-    return {
-      faceX: Math.max(-15, Math.min(15, deltaX / 20)),
-      faceY: Math.max(-10, Math.min(10, deltaY / 30)),
-      bodySkew: Math.max(-6, Math.min(6, -deltaX / 120)),
-    };
-  };
-
-  const purplePos = calculatePosition(purpleRef);
-  const blackPos = calculatePosition(blackRef);
-  const yellowPos = calculatePosition(yellowRef);
-  const orangePos = calculatePosition(orangeRef);
-  const isHidingPassword = passwordLength > 0 && !showPassword;
+  const purplePos = bodyPosition(purpleRef, pointer);
+  const blackPos = bodyPosition(blackRef, pointer);
+  const yellowPos = bodyPosition(yellowRef, pointer);
+  const orangePos = bodyPosition(orangeRef, pointer);
+  const revealingPassword = passwordLength > 0 && showPassword;
+  const hidingPassword = passwordLength > 0 && !showPassword;
 
   return (
-    <div className="relative" style={{ width: '550px', height: '400px' }}>
+    <div className="relative" style={{ width: '550px', height: '400px' }} aria-hidden="true">
       <div
         ref={purpleRef}
         className="absolute bottom-0 transition-all duration-700 ease-in-out"
         style={{
           left: '70px',
           width: '180px',
-          height: isTyping || isHidingPassword ? '440px' : '400px',
+          height: isTyping || hidingPassword ? '440px' : '400px',
           backgroundColor: '#6C3FF5',
           borderRadius: '10px 10px 0 0',
           zIndex: 1,
-          transform: passwordLength > 0 && showPassword
+          transform: revealingPassword
             ? 'skewX(0deg)'
-            : isTyping || isHidingPassword
+            : isTyping || hidingPassword
               ? `skewX(${(purplePos.bodySkew || 0) - 12}deg) translateX(40px)`
               : `skewX(${purplePos.bodySkew || 0}deg)`,
           transformOrigin: 'bottom center',
@@ -278,30 +346,24 @@ export function AnimatedCharacters({
         <div
           className="absolute flex gap-8 transition-all duration-700 ease-in-out"
           style={{
-            left: passwordLength > 0 && showPassword ? '20px' : isLookingAtEachOther ? '55px' : `${45 + purplePos.faceX}px`,
-            top: passwordLength > 0 && showPassword ? '35px' : isLookingAtEachOther ? '65px' : `${40 + purplePos.faceY}px`,
+            left: revealingPassword ? '20px' : lookingAtEachOther ? '55px' : `${45 + purplePos.faceX}px`,
+            top: revealingPassword ? '35px' : lookingAtEachOther ? '65px' : `${40 + purplePos.faceY}px`,
           }}
         >
-          <EyeBall
-            size={18}
-            pupilSize={7}
-            maxDistance={5}
-            eyeColor="white"
-            pupilColor="#2D2D2D"
-            isBlinking={isPurpleBlinking}
-            forceLookX={passwordLength > 0 && showPassword ? (isPurplePeeking ? 4 : -4) : isLookingAtEachOther ? 3 : undefined}
-            forceLookY={passwordLength > 0 && showPassword ? (isPurplePeeking ? 5 : -4) : isLookingAtEachOther ? 4 : undefined}
-          />
-          <EyeBall
-            size={18}
-            pupilSize={7}
-            maxDistance={5}
-            eyeColor="white"
-            pupilColor="#2D2D2D"
-            isBlinking={isPurpleBlinking}
-            forceLookX={passwordLength > 0 && showPassword ? (isPurplePeeking ? 4 : -4) : isLookingAtEachOther ? 3 : undefined}
-            forceLookY={passwordLength > 0 && showPassword ? (isPurplePeeking ? 5 : -4) : isLookingAtEachOther ? 4 : undefined}
-          />
+          {[0, 1].map(index => (
+            <EyeBall
+              key={index}
+              size={18}
+              pupilSize={7}
+              maxDistance={5}
+              eyeColor="white"
+              pupilColor="#2D2D2D"
+              isBlinking={purpleBlinking}
+              pointer={pointer}
+              forceLookX={revealingPassword ? (purplePeeking ? 4 : -4) : lookingAtEachOther ? 3 : undefined}
+              forceLookY={revealingPassword ? (purplePeeking ? 5 : -4) : lookingAtEachOther ? 4 : undefined}
+            />
+          ))}
         </div>
       </div>
 
@@ -315,43 +377,37 @@ export function AnimatedCharacters({
           backgroundColor: '#2D2D2D',
           borderRadius: '8px 8px 0 0',
           zIndex: 2,
-          transform: passwordLength > 0 && showPassword
+          transform: revealingPassword
             ? 'skewX(0deg)'
-            : isLookingAtEachOther
-              ? `skewX(${(blackPos.bodySkew || 0) * 1.5 + 10}deg) translateX(20px)`
-              : isTyping || isHidingPassword
-                ? `skewX(${(blackPos.bodySkew || 0) * 1.5}deg)`
-                : `skewX(${blackPos.bodySkew || 0}deg)`,
+            : lookingAtEachOther
+              ? `skewX(${blackPos.bodySkew * 1.5 + 10}deg) translateX(20px)`
+              : isTyping || hidingPassword
+                ? `skewX(${blackPos.bodySkew * 1.5}deg)`
+                : `skewX(${blackPos.bodySkew}deg)`,
           transformOrigin: 'bottom center',
         }}
       >
         <div
           className="absolute flex gap-6 transition-all duration-700 ease-in-out"
           style={{
-            left: passwordLength > 0 && showPassword ? '10px' : isLookingAtEachOther ? '32px' : `${26 + blackPos.faceX}px`,
-            top: passwordLength > 0 && showPassword ? '28px' : isLookingAtEachOther ? '12px' : `${32 + blackPos.faceY}px`,
+            left: revealingPassword ? '10px' : lookingAtEachOther ? '32px' : `${26 + blackPos.faceX}px`,
+            top: revealingPassword ? '28px' : lookingAtEachOther ? '12px' : `${32 + blackPos.faceY}px`,
           }}
         >
-          <EyeBall
-            size={16}
-            pupilSize={6}
-            maxDistance={4}
-            eyeColor="white"
-            pupilColor="#2D2D2D"
-            isBlinking={isBlackBlinking}
-            forceLookX={passwordLength > 0 && showPassword ? -4 : isLookingAtEachOther ? 0 : undefined}
-            forceLookY={passwordLength > 0 && showPassword ? -4 : isLookingAtEachOther ? -4 : undefined}
-          />
-          <EyeBall
-            size={16}
-            pupilSize={6}
-            maxDistance={4}
-            eyeColor="white"
-            pupilColor="#2D2D2D"
-            isBlinking={isBlackBlinking}
-            forceLookX={passwordLength > 0 && showPassword ? -4 : isLookingAtEachOther ? 0 : undefined}
-            forceLookY={passwordLength > 0 && showPassword ? -4 : isLookingAtEachOther ? -4 : undefined}
-          />
+          {[0, 1].map(index => (
+            <EyeBall
+              key={index}
+              size={16}
+              pupilSize={6}
+              maxDistance={4}
+              eyeColor="white"
+              pupilColor="#2D2D2D"
+              isBlinking={blackBlinking}
+              pointer={pointer}
+              forceLookX={revealingPassword ? -4 : lookingAtEachOther ? 0 : undefined}
+              forceLookY={revealingPassword ? -4 : lookingAtEachOther ? -4 : undefined}
+            />
+          ))}
         </div>
       </div>
 
@@ -365,19 +421,28 @@ export function AnimatedCharacters({
           zIndex: 3,
           backgroundColor: '#FF9B6B',
           borderRadius: '120px 120px 0 0',
-          transform: passwordLength > 0 && showPassword ? 'skewX(0deg)' : `skewX(${orangePos.bodySkew || 0}deg)`,
+          transform: revealingPassword ? 'skewX(0deg)' : `skewX(${orangePos.bodySkew}deg)`,
           transformOrigin: 'bottom center',
         }}
       >
         <div
           className="absolute flex gap-8 transition-all duration-200 ease-out"
           style={{
-            left: passwordLength > 0 && showPassword ? '50px' : `${82 + (orangePos.faceX || 0)}px`,
-            top: passwordLength > 0 && showPassword ? '85px' : `${90 + (orangePos.faceY || 0)}px`,
+            left: revealingPassword ? '50px' : `${82 + orangePos.faceX}px`,
+            top: revealingPassword ? '85px' : `${90 + orangePos.faceY}px`,
           }}
         >
-          <Pupil size={12} maxDistance={5} pupilColor="#2D2D2D" forceLookX={passwordLength > 0 && showPassword ? -5 : undefined} forceLookY={passwordLength > 0 && showPassword ? -4 : undefined} />
-          <Pupil size={12} maxDistance={5} pupilColor="#2D2D2D" forceLookX={passwordLength > 0 && showPassword ? -5 : undefined} forceLookY={passwordLength > 0 && showPassword ? -4 : undefined} />
+          {[0, 1].map(index => (
+            <Pupil
+              key={index}
+              size={12}
+              maxDistance={5}
+              pupilColor="#2D2D2D"
+              pointer={pointer}
+              forceLookX={revealingPassword ? -5 : undefined}
+              forceLookY={revealingPassword ? -4 : undefined}
+            />
+          ))}
         </div>
       </div>
 
@@ -391,25 +456,34 @@ export function AnimatedCharacters({
           backgroundColor: '#E8D754',
           borderRadius: '70px 70px 0 0',
           zIndex: 4,
-          transform: passwordLength > 0 && showPassword ? 'skewX(0deg)' : `skewX(${yellowPos.bodySkew || 0}deg)`,
+          transform: revealingPassword ? 'skewX(0deg)' : `skewX(${yellowPos.bodySkew}deg)`,
           transformOrigin: 'bottom center',
         }}
       >
         <div
           className="absolute flex gap-6 transition-all duration-200 ease-out"
           style={{
-            left: passwordLength > 0 && showPassword ? '20px' : `${52 + (yellowPos.faceX || 0)}px`,
-            top: passwordLength > 0 && showPassword ? '35px' : `${40 + (yellowPos.faceY || 0)}px`,
+            left: revealingPassword ? '20px' : `${52 + yellowPos.faceX}px`,
+            top: revealingPassword ? '35px' : `${40 + yellowPos.faceY}px`,
           }}
         >
-          <Pupil size={12} maxDistance={5} pupilColor="#2D2D2D" forceLookX={passwordLength > 0 && showPassword ? -5 : undefined} forceLookY={passwordLength > 0 && showPassword ? -4 : undefined} />
-          <Pupil size={12} maxDistance={5} pupilColor="#2D2D2D" forceLookX={passwordLength > 0 && showPassword ? -5 : undefined} forceLookY={passwordLength > 0 && showPassword ? -4 : undefined} />
+          {[0, 1].map(index => (
+            <Pupil
+              key={index}
+              size={12}
+              maxDistance={5}
+              pupilColor="#2D2D2D"
+              pointer={pointer}
+              forceLookX={revealingPassword ? -5 : undefined}
+              forceLookY={revealingPassword ? -4 : undefined}
+            />
+          ))}
         </div>
         <div
           className="absolute h-[4px] w-20 rounded-full bg-[#2D2D2D] transition-all duration-200 ease-out"
           style={{
-            left: passwordLength > 0 && showPassword ? '10px' : `${40 + (yellowPos.faceX || 0)}px`,
-            top: passwordLength > 0 && showPassword ? '88px' : `${88 + (yellowPos.faceY || 0)}px`,
+            left: revealingPassword ? '10px' : `${40 + yellowPos.faceX}px`,
+            top: revealingPassword ? '88px' : `${88 + yellowPos.faceY}px`,
           }}
         />
       </div>

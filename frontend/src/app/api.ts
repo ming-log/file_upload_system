@@ -5,7 +5,10 @@
 
 import type {
   AuthUser, User, Class, Student, Course, Assignment, Submission, Role,
+  UserWriteInput, StudentWriteInput, StudentLearningResponse, ClassSummaryResponse,
+  AssignmentSummaryResponse, AssignmentRosterResponse,
 } from './types';
+import { syncServerTime } from './datetime';
 
 const TOKEN_KEY = 'auth_token';
 export const AUTH_EXPIRED_EVENT = 'app:auth-expired';
@@ -23,15 +26,21 @@ export function setToken(token: string | null) {
 export class ApiError extends Error {
   status: number;
   code?: string;
-  constructor(status: number, message: string, code?: string) {
+  details?: unknown;
+
+  constructor(status: number, message: string, code?: string, details?: unknown) {
     super(message);
+    this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
 export function isAuthExpiredError(error: unknown): boolean {
-  return error instanceof ApiError && error.code === UNAUTHENTICATED_CODE;
+  if (!(error instanceof ApiError)) return false;
+  if (error.code) return error.code === UNAUTHENTICATED_CODE;
+  return error.status === 401;
 }
 
 export function getAuthHeaders(): Record<string, string> {
@@ -46,40 +55,117 @@ function notifyAuthExpired(error: ApiError) {
   window.dispatchEvent(new CustomEvent(AUTH_EXPIRED_EVENT, { detail: error }));
 }
 
+function detailMessage(detail: unknown): string | undefined {
+  if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  if (Array.isArray(detail)) {
+    const first = detail[0] as any;
+    if (first) {
+      const loc = Array.isArray(first.loc)
+        ? first.loc.filter((part: unknown) => part !== 'body').join('.')
+        : '';
+      const raw = typeof first.msg === 'string' ? first.msg : '字段校验失败';
+      return loc ? `${loc}：${raw}` : raw;
+    }
+  }
+  if (detail && typeof detail === 'object') {
+    const item = detail as any;
+    if (typeof item.message === 'string' && item.message.trim()) return item.message.trim();
+    if (typeof item.msg === 'string' && item.msg.trim()) return item.msg.trim();
+  }
+  return undefined;
+}
+
+function codeFromData(data: any, status: number): string | undefined {
+  const direct = typeof data?.code === 'string' ? data.code : undefined;
+  const nested = typeof data?.detail?.error_code === 'string'
+    ? data.detail.error_code
+    : undefined;
+  if (direct || nested) return direct || nested;
+  if (status === 413) return 'PAYLOAD_TOO_LARGE';
+  if (status === 422) return 'VALIDATION_ERROR';
+  if (status === 401) return UNAUTHENTICATED_CODE;
+  return undefined;
+}
+
+function statusMessage(status: number): string | undefined {
+  switch (status) {
+    case 0: return '网络连接失败，请检查网络后重试';
+    case 400: return '请求内容有误，请检查后重试';
+    case 401: return '登录状态已过期，请重新登录';
+    case 403: return '当前账号无权执行此操作';
+    case 404: return '请求的资源不存在或已被删除';
+    case 409: return '数据冲突，请刷新后重试';
+    case 413: return '上传内容超过服务器限制，请减少文件数量或大小后重试';
+    case 422: return '请求内容未通过校验，请检查填写内容或刷新后重试';
+    case 429: return '操作过于频繁，请稍后再试';
+    case 502: return '服务暂时不可用，请稍后重试；如为提交操作，请先核对提交回执';
+    case 503: return '服务暂时不可用，请稍后重试';
+    case 504: return '服务响应超时，请稍后重试；如为提交操作，请先核对提交回执';
+    default: return status >= 500 ? '服务器暂时无法处理请求，请稍后重试' : undefined;
+  }
+}
+
 function apiErrorFromData(
-  res: Response,
+  status: number,
   data: any,
   fallbackMessage: string,
+  rawText = '',
 ): ApiError {
   const detail = data?.detail;
-  const code = typeof detail === 'object' ? detail?.error_code : undefined;
-  const message = typeof detail === 'object'
-    ? detail?.message
-    : (detail || res.statusText || fallbackMessage);
-  const error = new ApiError(res.status, message || fallbackMessage, code);
+  const message = detailMessage(detail)
+    || (typeof data?.message === 'string' ? data.message : undefined)
+    || statusMessage(status)
+    || resStatusText(status)
+    || fallbackMessage;
+  const code = codeFromData(data, status);
+  const error = new ApiError(status, message, code, detail ?? data ?? rawText);
   notifyAuthExpired(error);
   return error;
+}
+
+function resStatusText(status: number): string {
+  switch (status) {
+    case 400: return 'Bad Request';
+    case 401: return 'Unauthorized';
+    case 403: return 'Forbidden';
+    case 404: return 'Not Found';
+    case 413: return 'Payload Too Large';
+    case 422: return 'Unprocessable Content';
+    case 500: return 'Internal Server Error';
+    default: return '';
+  }
+}
+
+function parseJson(text: string): any {
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 export async function apiErrorFromResponse(
   res: Response,
   fallbackMessage = '请求失败',
 ): Promise<ApiError> {
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
-  }
-  return apiErrorFromData(res, data, fallbackMessage);
+  const text = await res.text().catch(() => '');
+  return apiErrorFromData(res.status, parseJson(text), fallbackMessage, text);
+}
+
+export interface ApiRequestOptions {
+  signal?: AbortSignal;
 }
 
 const BASE = '/api';
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  options: ApiRequestOptions = {},
+): Promise<T> {
   const headers = getAuthHeaders();
-
   let payload: BodyInit | undefined;
   if (body instanceof FormData) {
     payload = body;
@@ -88,24 +174,47 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     payload = JSON.stringify(body);
   }
 
-  const res = await fetch(`${BASE}${path}`, { method, headers, body: payload });
+  try {
+    const res = await fetch(`${BASE}${path}`, {
+      method,
+      headers,
+      body: payload,
+      signal: options.signal,
+    });
 
-  if (res.status === 204) return undefined as T;
-
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
-
-  if (!res.ok) {
-    throw apiErrorFromData(res, data, '请求失败');
+    if (res.status === 204) {
+      syncServerTime(res.headers.get('Date'));
+      return undefined as T;
+    }
+    const text = await res.text();
+    const data = parseJson(text);
+    if (!res.ok) {
+      throw apiErrorFromData(res.status, data, '请求失败', text);
+    }
+    if (text && data === null) {
+      throw new ApiError(
+        res.status,
+        '服务器返回了无法识别的响应，请稍后重试',
+        'INVALID_RESPONSE',
+        text,
+      );
+    }
+    syncServerTime(res.headers.get('Date'));
+    return data as T;
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw new ApiError(0, '请求已取消', 'REQUEST_ABORTED');
+    }
+    throw new ApiError(0, '网络连接失败，请检查网络后重试', 'NETWORK_ERROR');
   }
-  return data as T;
 }
 
 export const api = {
-  get: <T>(p: string) => request<T>('GET', p),
-  post: <T>(p: string, b?: unknown) => request<T>('POST', p, b),
-  put: <T>(p: string, b?: unknown) => request<T>('PUT', p, b),
-  del: <T>(p: string) => request<T>('DELETE', p),
+  get: <T>(p: string, options?: ApiRequestOptions) => request<T>('GET', p, undefined, options),
+  post: <T>(p: string, b?: unknown, options?: ApiRequestOptions) => request<T>('POST', p, b, options),
+  put: <T>(p: string, b?: unknown, options?: ApiRequestOptions) => request<T>('PUT', p, b, options),
+  del: <T>(p: string, options?: ApiRequestOptions) => request<T>('DELETE', p, undefined, options),
 };
 
 // --------------------------------------------------------------------------- //
@@ -123,26 +232,42 @@ export interface CaptchaResponse {
   image: string;
 }
 
+export interface BatchFailure {
+  row_id: number | string;
+  reason: string;
+}
+
 export interface BatchResult {
   success_count: number;
   failure_count: number;
-  failures: { row_id: number | string; reason: string }[];
+  failures: BatchFailure[];
 }
 
 export const authApi = {
-  captcha: () => api.get<CaptchaResponse>('/auth/captcha'),
-  schools: () => api.get<string[]>('/auth/schools'),
-  loginStudent: (school: string, studentId: string, password: string, captchaId?: string, captcha?: string) =>
-    api.post<LoginResponse>('/auth/login/student', { school, studentId, password, captchaId, captcha }),
-  loginTeacher: (account: string, password: string) =>
-    api.post<LoginResponse>('/auth/login/teacher', { account, password }),
-  sendEmailCode: (email?: string) =>
+  captcha: (options?: ApiRequestOptions) => api.get<CaptchaResponse>('/auth/captcha', options),
+  schools: (options?: ApiRequestOptions) => api.get<string[]>('/auth/schools', options),
+  loginStudent: (
+    school: string,
+    studentId: string,
+    password: string,
+    captchaId?: string,
+    captcha?: string,
+    options?: ApiRequestOptions,
+  ) => api.post<LoginResponse>(
+    '/auth/login/student',
+    { school, studentId, password, captchaId, captcha },
+    options,
+  ),
+  loginTeacher: (account: string, password: string, options?: ApiRequestOptions) =>
+    api.post<LoginResponse>('/auth/login/teacher', { account, password }, options),
+  sendEmailCode: (email?: string, options?: ApiRequestOptions) =>
     api.post<{ status: string; email: string }>(
       '/auth/email/send-code',
       email ? { email } : undefined,
+      options,
     ),
-  verifyEmail: (code: string, newPassword: string) =>
-    api.post<{ status: string; user: AuthUser }>('/auth/email/verify', { code, newPassword }),
+  verifyEmail: (code: string, newPassword: string, options?: ApiRequestOptions) =>
+    api.post<{ status: string; user: AuthUser }>('/auth/email/verify', { code, newPassword }, options),
 };
 
 export interface MeProfile {
@@ -160,42 +285,58 @@ export interface MeProfile {
 }
 
 export const meApi = {
-  get: () => api.get<MeProfile>('/me'),
-  update: (data: { name?: string; email?: string; avatar?: string }) =>
-    api.put<MeProfile>('/me', data),
+  get: (options?: ApiRequestOptions) => api.get<MeProfile>('/me', options),
+  update: (
+    data: { name?: string; email?: string; avatar?: string },
+    options?: ApiRequestOptions,
+  ) => api.put<MeProfile>('/me', data, options),
 };
 
+export interface ResetPasswordResult {
+  status: string;
+  revokedSessions: number;
+  access_token?: string | null;
+}
+
 export const usersApi = {
-  list: () => api.get<User[]>('/users'),
-  create: (u: Omit<User, 'id' | 'createdAt'>) => api.post<User>('/users', u),
-  update: (id: string, u: Omit<User, 'id' | 'createdAt'>) => api.put<User>(`/users/${id}`, u),
+  list: (options?: ApiRequestOptions) => api.get<User[]>('/users', options),
+  create: (u: UserWriteInput) => api.post<User>('/users', u),
+  update: (id: string, u: UserWriteInput) => api.put<User>(`/users/${id}`, u),
   remove: (id: string) => api.del<{ status: string }>(`/users/${id}`),
-  batch: (records: Omit<User, 'id' | 'createdAt'>[]) =>
+  resetPassword: async (id: string, newPassword: string) => {
+    const result = await api.post<ResetPasswordResult>(`/users/${id}/reset-password`, { newPassword });
+    if (result.access_token) setToken(result.access_token);
+    return result;
+  },
+  batch: (records: UserWriteInput[]) =>
     api.post<BatchResult>('/users/batch', { records }),
 };
 
 export const classesApi = {
-  list: () => api.get<Class[]>('/classes'),
+  list: (options?: ApiRequestOptions) => api.get<Class[]>('/classes', options),
   create: (c: { school: string; grade: string; major: string; logo?: string }) =>
     api.post<Class>('/classes', c),
   update: (id: string, c: { school: string; grade: string; major: string; logo?: string }) =>
     api.put<Class>(`/classes/${id}`, c),
   remove: (id: string) => api.del<{ status: string }>(`/classes/${id}`),
-  listStudents: (classId: string) => api.get<Student[]>(`/classes/${classId}/students`),
-  createStudent: (classId: string, s: Omit<Student, 'id' | 'classId'>) =>
+  listStudents: (classId: string, options?: ApiRequestOptions) =>
+    api.get<Student[]>(`/classes/${classId}/students`, options),
+  createStudent: (classId: string, s: StudentWriteInput) =>
     api.post<Student>(`/classes/${classId}/students`, s),
-  batchStudents: (classId: string, records: Omit<Student, 'id' | 'classId'>[]) =>
+  batchStudents: (classId: string, records: StudentWriteInput[]) =>
     api.post<BatchResult>(`/classes/${classId}/students/batch`, { records }),
 };
 
 export const studentsApi = {
-  listAll: () => api.get<Student[]>('/students'),
-  update: (id: string, s: Omit<Student, 'id' | 'classId'>) => api.put<Student>(`/students/${id}`, s),
+  listAll: (options?: ApiRequestOptions) => api.get<Student[]>('/students', options),
+  update: (id: string, s: StudentWriteInput) => api.put<Student>(`/students/${id}`, s),
   remove: (id: string) => api.del<{ status: string }>(`/students/${id}`),
+  resetPassword: (id: string, newPassword: string) =>
+    api.post<ResetPasswordResult>(`/students/${id}/reset-password`, { newPassword }),
 };
 
 export const coursesApi = {
-  list: () => api.get<Course[]>('/courses'),
+  list: (options?: ApiRequestOptions) => api.get<Course[]>('/courses', options),
   create: (c: { semester: string; name: string; classId: string }) =>
     api.post<Course>('/courses', c),
   update: (id: string, c: { semester: string; name: string; classId: string }) =>
@@ -213,20 +354,174 @@ export interface AssignmentInput {
 }
 
 export const assignmentsApi = {
-  list: () => api.get<Assignment[]>('/assignments'),
+  list: (options?: ApiRequestOptions) => api.get<Assignment[]>('/assignments', options),
   create: (a: AssignmentInput) => api.post<Assignment>('/assignments', a),
   update: (id: string, a: AssignmentInput) => api.put<Assignment>(`/assignments/${id}`, a),
   remove: (id: string) => api.del<{ status: string }>(`/assignments/${id}`),
 };
 
-export const submissionsApi = {
-  list: () => api.get<Submission[]>('/submissions'),
-  submit: (assignmentId: string, files: File[], comment: string) => {
-    const fd = new FormData();
-    files.forEach(f => fd.append('files', f));
-    fd.append('comment', comment);
-    return api.post<Submission>(`/assignments/${assignmentId}/submissions`, fd);
+export interface RosterQuery {
+  status?: 'all' | 'submitted' | 'missing';
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export const overviewApi = {
+  studentAssignments: async (options?: ApiRequestOptions) => {
+    const data = await api.get<StudentLearningResponse>('/me/assignments', options);
+    syncServerTime(data.serverNow);
+    return data;
   },
+  classSummary: async (options?: ApiRequestOptions) => {
+    const data = await api.get<ClassSummaryResponse>('/classes/summary', options);
+    syncServerTime(data.serverNow);
+    return data;
+  },
+  assignmentSummary: async (options?: ApiRequestOptions) => {
+    const data = await api.get<AssignmentSummaryResponse>('/assignments/summary', options);
+    syncServerTime(data.serverNow);
+    return data;
+  },
+  assignmentRoster: async (
+    assignmentId: string,
+    query: RosterQuery = {},
+    options?: ApiRequestOptions,
+  ) => {
+    const params = new URLSearchParams();
+    params.set('status', query.status || 'all');
+    if (query.search?.trim()) params.set('search', query.search.trim());
+    params.set('page', String(query.page || 1));
+    params.set('pageSize', String(query.pageSize || 30));
+    const data = await api.get<AssignmentRosterResponse>(
+      `/assignments/${encodeURIComponent(assignmentId)}/roster?${params.toString()}`,
+      options,
+    );
+    syncServerTime(data.serverNow);
+    return data;
+  },
+};
+
+export interface SubmitAssignmentOptions {
+  onProgress?: (percent: number) => void;
+  signal?: AbortSignal;
+  operationId?: string;
+}
+
+export interface ResumableFileSpec {
+  clientId: string;
+  name: string;
+  size: number;
+  lastModified: number;
+  type: string;
+  sha256: string;
+}
+
+export interface ResumableUploadedFile {
+  fileId: string;
+  clientId: string;
+  position: number;
+  name: string;
+  size: number;
+  lastModified: number;
+  type: string;
+  sha256: string;
+  chunkSize: number;
+  chunkCount: number;
+  uploadedChunks: number[];
+  missingChunks: number[];
+  uploadedBytes: number;
+  complete: boolean;
+}
+
+export interface ResumableUploadSession {
+  uploadId: string;
+  operationId: string;
+  assignmentId: string;
+  status: 'open' | 'committing' | 'completed' | 'cancelled' | 'expired' | 'stale';
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  serverNow: string;
+  limits: {
+    chunkSize: number;
+    maxChunks: number;
+    ttlSeconds: number;
+  };
+  files: ResumableUploadedFile[];
+  uploadedBytes: number;
+  totalBytes: number;
+  receipt: Submission | null;
+  verified?: boolean;
+}
+
+export interface ResumableChunkResult {
+  duplicate: boolean;
+  uploadId: string;
+  fileId: string;
+  chunkIndex: number;
+  uploadedBytes: number;
+  file: ResumableUploadedFile;
+}
+
+export type ResumableCompleteResult =
+  | { status: 'completed'; submission: Submission }
+  | { status: 'committing'; uploadId: string; message?: string };
+
+export function newOperationId(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === 'function') {
+    return cryptoApi.randomUUID();
+  }
+  const random = Math.random().toString(36).slice(2);
+  return `op-${Date.now().toString(36)}-${random}`;
+}
+
+export const resumableUploadsApi = {
+  create: (
+    input: { assignmentId: string; operationId: string; files: ResumableFileSpec[] },
+    options?: ApiRequestOptions,
+  ) => api.post<ResumableUploadSession>('/submissions/resumable', input, options),
+  get: (uploadId: string, options?: ApiRequestOptions) =>
+    api.get<ResumableUploadSession>(
+      `/submissions/resumable/${encodeURIComponent(uploadId)}`,
+      options,
+    ),
+  verify: (uploadId: string, options?: ApiRequestOptions) =>
+    api.post<ResumableUploadSession>(
+      `/submissions/resumable/${encodeURIComponent(uploadId)}/verify`,
+      undefined,
+      options,
+    ),
+  putChunk: (
+    uploadId: string,
+    fileId: string,
+    chunkIndex: number,
+    data: Blob,
+    sha256: string,
+    options?: ApiRequestOptions,
+  ) => putResumableChunk(uploadId, fileId, chunkIndex, data, sha256, options),
+  complete: (uploadId: string, comment: string, options?: ApiRequestOptions) =>
+    api.post<ResumableCompleteResult>(
+      `/submissions/resumable/${encodeURIComponent(uploadId)}/complete`,
+      { comment },
+      options,
+    ),
+  cancel: (uploadId: string, options?: ApiRequestOptions) =>
+    api.del<{ uploadId: string; status: string }>(
+      `/submissions/resumable/${encodeURIComponent(uploadId)}`,
+      options,
+    ),
+};
+
+export const submissionsApi = {
+  list: (options?: ApiRequestOptions) => api.get<Submission[]>('/submissions', options),
+  submit: (
+    assignmentId: string,
+    files: File[],
+    comment: string,
+    options?: SubmitAssignmentOptions,
+  ) => uploadSubmission(assignmentId, files, comment, options),
   // 下载单个提交文件。storageId 为含 "/" 的分层对象键，必须经查询参数传递（编码后）。
   fileUrl: (submissionId: string, storageId: string) =>
     `${BASE}/submissions/${submissionId}/file?storageId=${encodeURIComponent(storageId)}`,
@@ -237,10 +532,125 @@ export const submissionsApi = {
     downloadZip(`${BASE}/assignments/${assignmentId}/submissions/export`),
 };
 
+function uploadSubmission(
+  assignmentId: string,
+  files: File[],
+  comment: string,
+  options: SubmitAssignmentOptions = {},
+): Promise<Submission> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new ApiError(0, '提交已取消', 'REQUEST_ABORTED'));
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    const fd = new FormData();
+    files.forEach(file => fd.append('files', file));
+    fd.append('comment', comment);
+    fd.append('operationId', options.operationId || newOperationId());
+
+    let settled = false;
+    const cleanup = () => {
+      options.signal?.removeEventListener('abort', handleAbort);
+    };
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+    const handleAbort = () => {
+      xhr.abort();
+      finish(() => reject(new ApiError(0, '提交已取消', 'REQUEST_ABORTED')));
+    };
+
+    xhr.open('POST', `${BASE}/assignments/${encodeURIComponent(assignmentId)}/submissions`);
+    const headers = getAuthHeaders();
+    Object.entries(headers).forEach(([name, value]) => xhr.setRequestHeader(name, value));
+
+    xhr.upload.onprogress = event => {
+      if (!event.lengthComputable || !options.onProgress) return;
+      const percent = Math.max(0, Math.min(100, Math.round((event.loaded / event.total) * 100)));
+      options.onProgress(percent);
+    };
+    xhr.onerror = () => finish(() => reject(
+      new ApiError(0, '网络连接中断，请重试或在重新登录后核对提交回执', 'NETWORK_ERROR'),
+    ));
+    xhr.ontimeout = () => finish(() => reject(
+      new ApiError(0, '上传超时，请重试或核对提交回执', 'NETWORK_ERROR'),
+    ));
+    xhr.onload = () => {
+      const data = parseJson(xhr.responseText);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (!data) {
+          finish(() => reject(new ApiError(
+            xhr.status,
+            '服务器已响应，但回执无法识别，请刷新后核对提交结果',
+            'INVALID_RESPONSE',
+            xhr.responseText,
+          )));
+          return;
+        }
+        syncServerTime(xhr.getResponseHeader('Date'));
+        finish(() => resolve(data as Submission));
+        return;
+      }
+      finish(() => reject(apiErrorFromData(
+        xhr.status,
+        data,
+        '提交失败，请重试',
+        xhr.responseText,
+      )));
+    };
+
+    options.signal?.addEventListener('abort', handleAbort, { once: true });
+    xhr.send(fd);
+  });
+}
+
+async function putResumableChunk(
+  uploadId: string,
+  fileId: string,
+  chunkIndex: number,
+  data: Blob,
+  sha256: string,
+  options: ApiRequestOptions = {},
+): Promise<ResumableChunkResult> {
+  const headers = getAuthHeaders();
+  headers['Content-Type'] = 'application/octet-stream';
+  headers['X-Chunk-SHA256'] = sha256;
+  let res: Response;
+  try {
+    res = await fetch(
+      `${BASE}/submissions/resumable/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(fileId)}/chunks/${chunkIndex}`,
+      { method: 'PUT', headers, body: data, signal: options.signal },
+    );
+  } catch (error) {
+    if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw new ApiError(0, '上传已暂停', 'REQUEST_ABORTED');
+    }
+    throw new ApiError(0, '网络连接中断，已保存的分片不会丢失', 'NETWORK_ERROR');
+  }
+  const text = await res.text();
+  const parsed = parseJson(text);
+  if (!res.ok) throw apiErrorFromData(res.status, parsed, '分片上传失败', text);
+  if (!parsed) {
+    throw new ApiError(res.status, '服务器返回了无法识别的分片结果', 'INVALID_RESPONSE', text);
+  }
+  syncServerTime(res.headers.get('Date'));
+  return parsed as ResumableChunkResult;
+}
+
 // 通用：带鉴权头请求一个会返回文件流的端点，解析文件名并返回 Blob。
 async function downloadZip(url: string): Promise<{ blob: Blob; filename: string }> {
   const headers = getAuthHeaders();
-  const res = await fetch(url, { headers });
+  let res: Response;
+  try {
+    res = await fetch(url, { headers });
+  } catch {
+    throw new ApiError(0, '网络连接失败，请稍后重试', 'NETWORK_ERROR');
+  }
   if (!res.ok) {
     throw await apiErrorFromResponse(res, '导出失败');
   }
@@ -251,5 +661,6 @@ async function downloadZip(url: string): Promise<{ blob: Blob; filename: string 
   if (star) filename = decodeURIComponent(star[1]);
   else if (plain) filename = plain[1];
   const blob = await res.blob();
+  syncServerTime(res.headers.get('Date'));
   return { blob, filename };
 }

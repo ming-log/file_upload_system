@@ -1,245 +1,448 @@
 import { useState } from 'react';
-import { Plus, Trash2, Edit2, BookCopy, X, AlertCircle } from 'lucide-react';
+import { AlertCircle, BookCopy, Download, Edit2, Plus, Trash2, X } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useApp } from '../../context';
 import { formatDate } from '../../datetime';
 import type { Course } from '../../types';
+import { ExportJobsDialog } from './ExportJobsDialog';
 
-interface FormData { semester: string; name: string; classId: string; }
+interface FormData {
+  semester: string;
+  name: string;
+  classId: string;
+}
+
 const emptyForm: FormData = { semester: '', name: '', classId: '' };
+const BASE_SEMESTERS = [
+  '2024春季学期', '2024秋季学期', '2025春季学期', '2025秋季学期',
+  '2026春季学期', '2026秋季学期',
+];
 
-const SEMESTERS = ['2024春季学期', '2024秋季学期', '2025春季学期', '2025秋季学期', '2026春季学期', '2026秋季学期'];
+function errorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
+}
 
 export function CoursesPage() {
-  const { currentUser, classes, courses, assignments, addCourse, updateCourse, deleteCourse } = useApp();
+  const {
+    currentUser, classes, courses, assignments, selectedClassId,
+    addCourse, updateCourse, deleteCourse,
+  } = useApp();
 
   const myClasses = currentUser?.role === 'admin'
     ? classes
-    : classes.filter(c => c.teacherId === currentUser?.id);
+    : classes.filter(clazz => clazz.teacherId === currentUser?.id);
   const myCourses = currentUser?.role === 'admin'
     ? courses
-    : courses.filter(c => c.teacherId === currentUser?.id);
+    : courses.filter(course => course.teacherId === currentUser?.id);
 
   const [editOpen, setEditOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
   const [form, setForm] = useState<FormData>(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formError, setFormError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [search, setSearch] = useState('');
+  const [semesterFilter, setSemesterFilter] = useState('');
+  const [classFilter, setClassFilter] = useState('');
+  const [exportScope, setExportScope] = useState<{ id: string; name: string } | null>(null);
 
-  const filtered = myCourses.filter(c => {
-    const q = search.toLowerCase();
-    const cls = classes.find(cl => cl.id === c.classId);
-    return !search || c.name.toLowerCase().includes(q) || c.semester.toLowerCase().includes(q) ||
-      (cls && `${cls.grade} ${cls.major}`.toLowerCase().includes(q));
+  const classById = new Map(classes.map(clazz => [clazz.id, clazz]));
+  const semesterOptions = Array.from(new Set([...BASE_SEMESTERS, ...myCourses.map(course => course.semester)]));
+  const filtered = myCourses.filter(course => {
+    const query = search.trim().toLowerCase();
+    const clazz = classById.get(course.classId);
+    const searchable = `${course.name} ${course.semester} ${clazz ? `${clazz.grade} ${clazz.major} ${clazz.school}` : ''}`.toLowerCase();
+    return (!query || searchable.includes(query))
+      && (!semesterFilter || course.semester === semesterFilter)
+      && (!classFilter || course.classId === classFilter);
   });
 
+  const deleteTarget = deleteConfirm ? myCourses.find(course => course.id === deleteConfirm) : undefined;
+  const deleteAssignments = deleteTarget
+    ? assignments.filter(assignment => assignment.courseId === deleteTarget.id)
+    : [];
+
   const openAdd = () => {
-    setForm({ ...emptyForm, classId: myClasses[0]?.id || '' });
+    const preferredClassId = selectedClassId && myClasses.some(clazz => clazz.id === selectedClassId)
+      ? selectedClassId
+      : myClasses[0]?.id || '';
+    setForm({ ...emptyForm, classId: preferredClassId });
     setEditingId(null);
     setFormError('');
     setEditOpen(true);
   };
 
-  const openEdit = (c: Course) => {
-    setForm({ semester: c.semester, name: c.name, classId: c.classId });
-    setEditingId(c.id);
+  const openEdit = (course: Course) => {
+    setForm({ semester: course.semester, name: course.name, classId: course.classId });
+    setEditingId(course.id);
     setFormError('');
     setEditOpen(true);
   };
 
-  const handleSave = () => {
-    if (!form.semester.trim()) { setFormError('请输入学期'); return; }
-    if (!form.name.trim()) { setFormError('请输入课程名称'); return; }
+  const handleSave = async () => {
+    if (saving) return;
+    const semester = form.semester.trim();
+    const name = form.name.trim();
+    if (!semester) { setFormError('请输入学期'); return; }
+    if (!name) { setFormError('请输入课程名称'); return; }
     if (!form.classId) { setFormError('请选择关联班级'); return; }
-    if (editingId) {
-      const existing = courses.find(c => c.id === editingId)!;
-      updateCourse({ ...existing, ...form, name: form.name.trim(), semester: form.semester.trim() });
-    } else {
-      addCourse({ ...form, name: form.name.trim(), semester: form.semester.trim() });
+
+    setSaving(true);
+    setFormError('');
+    try {
+      if (editingId) {
+        const existing = myCourses.find(course => course.id === editingId);
+        if (!existing) throw new Error('课程不存在，请刷新列表后重试');
+        await updateCourse({ ...existing, semester, name, classId: form.classId });
+      } else {
+        await addCourse({ semester, name, classId: form.classId });
+      }
+      setEditOpen(false);
+    } catch (error) {
+      setFormError(errorMessage(error, '保存失败，输入内容已保留，请重试'));
+    } finally {
+      setSaving(false);
     }
-    setEditOpen(false);
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      await deleteCourse(deleteTarget.id);
+      setDeleteConfirm(null);
+    } catch (error) {
+      setDeleteError(errorMessage(error, '删除失败，课程未被删除'));
+    } finally {
+      setDeleting(false);
+    }
   };
 
   const getClassName = (classId: string) => {
-    const c = classes.find(cl => cl.id === classId);
-    return c ? `${c.grade} ${c.major}` : '未知班级';
+    const clazz = classById.get(classId);
+    return clazz ? `${clazz.grade} ${clazz.major}` : '未知班级';
+  };
+
+  const openExport = (course: Course) => {
+    setExportScope({ id: course.id, name: `${course.name} · ${course.semester}` });
   };
 
   return (
-    <div className="p-6 max-w-6xl mx-auto">
-      <div className="flex items-center justify-between mb-6">
+    <div className="mx-auto max-w-6xl p-4 sm:p-6">
+      <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="text-2xl text-gray-900 flex items-center gap-2">
-            <BookCopy className="w-6 h-6 text-blue-600" />课程管理
-          </h1>
-          <p className="text-sm text-gray-500 mt-0.5">管理您的课程信息</p>
+          <h1 className="text-2xl font-semibold text-[#1F2329]">课程管理</h1>
+          <p className="mt-1 text-sm text-[#646A73]">管理班级的课程和学期信息</p>
         </div>
         <button
+          type="button"
           onClick={openAdd}
           disabled={myClasses.length === 0}
-          className="flex items-center gap-1.5 px-3 py-2 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          className="flat-btn-primary gap-1.5 px-3 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <Plus className="w-4 h-4" />新建课程
+          <Plus className="h-4 w-4" />新建课程
         </button>
       </div>
 
+      <div className="mb-5 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[#646A73]" aria-label="课程统计">
+        <span><strong className="font-medium tabular-nums text-[#1F2329]">{myCourses.length}</strong> 门课程</span>
+        <span className="text-[#DEE0E3]" aria-hidden="true">·</span>
+        <span><strong className="font-medium tabular-nums text-[#1F2329]">{new Set(myCourses.map(course => course.semester)).size}</strong> 个学期</span>
+        <span className="text-[#DEE0E3]" aria-hidden="true">·</span>
+        <span><strong className="font-medium tabular-nums text-[#1F2329]">{myClasses.length}</strong> 个班级</span>
+      </div>
+
       {myClasses.length === 0 && (
-        <div className="mb-4 flex items-center gap-2 bg-amber-50 border border-amber-100 text-amber-700 rounded-lg px-4 py-3 text-sm">
-          <AlertCircle className="w-4 h-4 flex-shrink-0" />
-          请先在"班级管理"中创建班级，才能创建课程
+        <div className="mb-4 flex items-center gap-2 rounded-md border border-[#FFE2C2] bg-[#FFF7ED] px-4 py-3 text-sm text-[#B25E09]">
+          <AlertCircle className="h-4 w-4 flex-shrink-0" />
+          请先在“班级管理”中创建班级，才能创建课程。
         </div>
       )}
 
-      <div className="mb-4">
-        <input
-          type="text"
-          placeholder="搜索课程名称、学期或班级..."
-          value={search}
-          onChange={e => setSearch(e.target.value)}
-          className="w-full max-w-sm px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-        />
-      </div>
-
-      <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
-        <table className="w-full">
-          <thead>
-            <tr className="border-b border-gray-100 bg-gray-50">
-              <th className="text-left px-4 py-3 text-xs text-gray-500 uppercase tracking-wide">课程名称</th>
-              <th className="text-left px-4 py-3 text-xs text-gray-500 uppercase tracking-wide">学期</th>
-              <th className="text-left px-4 py-3 text-xs text-gray-500 uppercase tracking-wide">关联班级</th>
-              <th className="text-left px-4 py-3 text-xs text-gray-500 uppercase tracking-wide">作业数</th>
-              <th className="text-left px-4 py-3 text-xs text-gray-500 uppercase tracking-wide">创建时间</th>
-              <th className="text-right px-4 py-3 text-xs text-gray-500 uppercase tracking-wide">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="text-center py-12">
-                  <BookCopy className="w-10 h-10 text-gray-200 mx-auto mb-2" />
-                  <p className="text-gray-400 text-sm">{search ? '没有找到匹配的课程' : '还没有创建课程'}</p>
-                </td>
-              </tr>
-            ) : filtered.map(c => {
-              const aCount = assignments.filter(a => a.courseId === c.id).length;
-              return (
-                <tr key={c.id} className="border-b border-gray-50 hover:bg-gray-50 transition-colors">
-                  <td className="px-4 py-3 text-sm text-gray-800">{c.name}</td>
-                  <td className="px-4 py-3">
-                    <span className="text-xs bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full">{c.semester}</span>
-                  </td>
-                  <td className="px-4 py-3 text-sm text-gray-600">{getClassName(c.classId)}</td>
-                  <td className="px-4 py-3 text-sm text-gray-600">{aCount}</td>
-                  <td className="px-4 py-3 text-sm text-gray-500">{formatDate(c.createdAt)}</td>
-                  <td className="px-4 py-3">
-                    <div className="flex items-center justify-end gap-1">
-                      <button onClick={() => openEdit(c)} className="p-1.5 rounded-lg hover:bg-blue-50 text-gray-400 hover:text-blue-600 transition-colors">
-                        <Edit2 className="w-4 h-4" />
-                      </button>
-                      <button onClick={() => setDeleteConfirm(c.id)} className="p-1.5 rounded-lg hover:bg-red-50 text-gray-400 hover:text-red-600 transition-colors">
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        <div className="px-4 py-2.5 border-t border-gray-100 bg-gray-50 text-xs text-gray-400">
-          共 {filtered.length} 门课程
+      <div className="mb-4 grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_11rem_14rem]">
+        <div>
+          <label htmlFor="course-search" className="sr-only">搜索课程</label>
+          <input
+            id="course-search"
+            type="search"
+            placeholder="搜索课程名称、学期或班级..."
+            value={search}
+            onChange={event => setSearch(event.target.value)}
+            className="flat-input"
+          />
+        </div>
+        <div>
+          <label htmlFor="course-semester-filter" className="sr-only">按学期筛选</label>
+          <select
+            id="course-semester-filter"
+            value={semesterFilter}
+            onChange={event => setSemesterFilter(event.target.value)}
+            className="flat-select"
+          >
+            <option value="">全部学期</option>
+            {semesterOptions.map(semester => <option key={semester} value={semester}>{semester}</option>)}
+          </select>
+        </div>
+        <div>
+          <label htmlFor="course-class-filter" className="sr-only">按班级筛选</label>
+          <select
+            id="course-class-filter"
+            value={classFilter}
+            onChange={event => setClassFilter(event.target.value)}
+            className="flat-select"
+          >
+            <option value="">全部班级</option>
+            {myClasses.map(clazz => (
+              <option key={clazz.id} value={clazz.id}>{clazz.grade} {clazz.major} · {clazz.school}</option>
+            ))}
+          </select>
         </div>
       </div>
 
-      {/* Add/Edit Dialog */}
-      <Dialog.Root open={editOpen} onOpenChange={setEditOpen}>
-        <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 bg-black/40 z-50" />
-          <Dialog.Content className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-white rounded-2xl shadow-2xl z-50 w-full max-w-md p-6">
-            <div className="flex items-center justify-between mb-5">
-              <Dialog.Title className="text-lg text-gray-900">{editingId ? '编辑课程' : '新建课程'}</Dialog.Title>
-              <Dialog.Close className="p-1 rounded-lg hover:bg-gray-100 text-gray-400"><X className="w-5 h-5" /></Dialog.Close>
+      <div className="overflow-hidden rounded-lg border border-[#DEE0E3] bg-white">
+        <div className="hidden overflow-x-auto md:block">
+          <table className="flat-table w-full">
+            <thead>
+              <tr className="border-b border-[#EFF0F1] bg-[#FAFBFC]">
+                <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">课程名称</th>
+                <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">学期</th>
+                <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">关联班级</th>
+                <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">作业数</th>
+                <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">创建时间</th>
+                <th className="px-4 py-3 text-right text-xs font-medium tracking-wide text-[#8F959E]">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-12 text-center">
+                    <BookCopy className="mx-auto mb-2 h-10 w-10 text-[#C9CDD4]" />
+                    <p className="text-sm text-[#646A73]">{search || semesterFilter || classFilter ? '没有匹配的课程' : '还没有创建课程'}</p>
+                  </td>
+                </tr>
+              ) : filtered.map(course => {
+                const assignmentCount = assignments.filter(assignment => assignment.courseId === course.id).length;
+                return (
+                  <tr key={course.id} className="border-b border-[#EFF0F1] hover:bg-[#F2F3F5]">
+                    <td className="px-4 py-3 text-sm text-[#1F2329]">{course.name}</td>
+                    <td className="px-4 py-3">
+                      <span className="rounded bg-[#F5F6F7] px-2 py-1 text-xs text-[#646A73]">{course.semester}</span>
+                    </td>
+                    <td className="px-4 py-3 text-sm text-[#646A73]">{getClassName(course.classId)}</td>
+                    <td className="px-4 py-3 text-sm text-[#646A73]">{assignmentCount}</td>
+                    <td className="px-4 py-3 text-sm text-[#646A73]">{formatDate(course.createdAt)}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex items-center justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openExport(course)}
+                          aria-label={`打开课程 ${course.name} 的异步导出任务`}
+                          title={`导出课程 ${course.name}`}
+                          className="flex h-10 w-10 items-center justify-center rounded-md text-[#8F959E] transition-[color,background-color,transform] hover:bg-[#E8F0FF] hover:text-[#3370FF] active:scale-95"
+                        >
+                          <Download className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openEdit(course)}
+                          aria-label={`编辑课程 ${course.name}`}
+                          title={`编辑课程 ${course.name}`}
+                          className="flex h-10 w-10 items-center justify-center rounded-md text-[#8F959E] transition-[color,background-color,transform] hover:bg-[#E8F0FF] hover:text-[#3370FF] active:scale-95"
+                        >
+                          <Edit2 className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setDeleteConfirm(course.id); setDeleteError(''); }}
+                          aria-label={`删除课程 ${course.name}`}
+                          title={`删除课程 ${course.name}`}
+                          className="flex h-10 w-10 items-center justify-center rounded-md text-[#8F959E] transition-[color,background-color,transform] hover:bg-[#FFF2F1] hover:text-[#C92A2A] active:scale-95"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="divide-y divide-[#EFF0F1] md:hidden">
+          {filtered.length === 0 ? (
+            <div className="py-12 text-center">
+              <BookCopy className="mx-auto mb-2 h-10 w-10 text-[#C9CDD4]" />
+              <p className="text-sm text-[#646A73]">{search || semesterFilter || classFilter ? '没有匹配的课程' : '还没有创建课程'}</p>
             </div>
+          ) : filtered.map(course => {
+            const assignmentCount = assignments.filter(assignment => assignment.courseId === course.id).length;
+            return (
+              <article key={course.id} className="p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h2 className="break-words text-sm font-medium text-[#1F2329]">{course.name}</h2>
+                    <p className="mt-1 text-sm text-[#646A73]">{getClassName(course.classId)}</p>
+                  </div>
+                  <span className="flex-shrink-0 rounded bg-[#F5F6F7] px-2 py-1 text-xs text-[#646A73]">{course.semester}</span>
+                </div>
+                <p className="mt-2 text-xs text-[#8F959E]">{assignmentCount} 项作业 · 创建于 {formatDate(course.createdAt)}</p>
+                <div className="mt-3 flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openExport(course)}
+                    aria-label={`打开课程 ${course.name} 的异步导出任务`}
+                    className="flat-btn-secondary gap-1.5 px-3"
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />导出
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEdit(course)}
+                    aria-label={`编辑课程 ${course.name}`}
+                    className="flat-btn-secondary gap-1.5 px-3"
+                  >
+                    <Edit2 className="h-4 w-4" />编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setDeleteConfirm(course.id); setDeleteError(''); }}
+                    aria-label={`删除课程 ${course.name}`}
+                    className="flat-btn-danger gap-1.5 px-3"
+                  >
+                    <Trash2 className="h-4 w-4" />删除
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+        <div className="border-t border-[#EFF0F1] bg-[#FAFBFC] px-4 py-2.5 text-xs text-[#8F959E]">
+          当前筛选共 {filtered.length} 门课程
+        </div>
+      </div>
+
+      <Dialog.Root open={editOpen} onOpenChange={open => { if (!saving) setEditOpen(open); }}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="flat-dialog-overlay fixed inset-0 z-50 bg-[#1F2329]/35" />
+          <Dialog.Content className="flat-dialog fixed left-1/2 top-1/2 z-50 max-h-[90vh] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 overflow-y-auto p-5 sm:p-6">
+            <div className="mb-5 flex items-center justify-between">
+              <Dialog.Title className="text-lg font-semibold text-[#1F2329]">{editingId ? '编辑课程' : '新建课程'}</Dialog.Title>
+              <Dialog.Close aria-label="关闭课程表单" disabled={saving} className="flex h-10 w-10 items-center justify-center rounded-md text-[#646A73] hover:bg-[#F2F3F5]">
+                <X className="h-5 w-5" />
+              </Dialog.Close>
+            </div>
+            <Dialog.Description className="sr-only">填写课程学期、课程名称并选择关联班级。</Dialog.Description>
             <div className="space-y-4">
               <div>
-                <label className="block text-sm text-gray-700 mb-1">学期 *</label>
-                <div className="flex gap-2">
-                  <select
-                    value={SEMESTERS.includes(form.semester) ? form.semester : ''}
-                    onChange={e => setForm(f => ({ ...f, semester: e.target.value }))}
-                    className="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
-                  >
-                    <option value="">选择学期</option>
-                    {SEMESTERS.map(s => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                </div>
+                <label htmlFor="course-form-semester" className="mb-1 block text-sm text-[#646A73]">学期 *</label>
+                <select
+                  id="course-form-semester-select"
+                  value={BASE_SEMESTERS.includes(form.semester) ? form.semester : ''}
+                  onChange={event => setForm(current => ({ ...current, semester: event.target.value }))}
+                  disabled={saving}
+                  className="flat-select"
+                >
+                  <option value="">选择常用学期</option>
+                  {BASE_SEMESTERS.map(semester => <option key={semester} value={semester}>{semester}</option>)}
+                </select>
                 <input
+                  id="course-form-semester"
                   type="text"
                   value={form.semester}
-                  onChange={e => setForm(f => ({ ...f, semester: e.target.value }))}
+                  onChange={event => setForm(current => ({ ...current, semester: event.target.value }))}
                   placeholder="或手动输入学期名称"
-                  className="mt-2 w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  disabled={saving}
+                  className="mt-2 flat-input"
                 />
               </div>
               <div>
-                <label className="block text-sm text-gray-700 mb-1">课程名称 *</label>
+                <label htmlFor="course-form-name" className="mb-1 block text-sm text-[#646A73]">课程名称 *</label>
                 <input
+                  id="course-form-name"
                   type="text"
                   value={form.name}
-                  onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
-                  placeholder="例：Web前端开发"
-                  className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  onChange={event => setForm(current => ({ ...current, name: event.target.value }))}
+                  placeholder="例：Web 前端开发"
+                  disabled={saving}
+                  className="flat-input"
                 />
               </div>
               <div>
-                <label className="block text-sm text-gray-700 mb-1">关联班级 *</label>
+                <label htmlFor="course-form-class" className="mb-1 block text-sm text-[#646A73]">关联班级 *</label>
                 <select
+                  id="course-form-class"
                   value={form.classId}
-                  onChange={e => setForm(f => ({ ...f, classId: e.target.value }))}
-                  className="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
+                  onChange={event => setForm(current => ({ ...current, classId: event.target.value }))}
+                  disabled={saving}
+                  className="flat-select"
                 >
                   <option value="">请选择班级</option>
-                  {myClasses.map(c => (
-                    <option key={c.id} value={c.id}>{c.grade} {c.major} - {c.school}</option>
+                  {myClasses.map(clazz => (
+                    <option key={clazz.id} value={clazz.id}>{clazz.grade} {clazz.major} - {clazz.school}</option>
                   ))}
                 </select>
               </div>
               {formError && (
-                <div className="flex items-center gap-2 text-red-600 bg-red-50 rounded-lg px-3 py-2 text-sm">
-                  <AlertCircle className="w-4 h-4" />{formError}
+                <div role="alert" className="flat-notice-enter flex items-start gap-2 rounded-md border border-[#F8C4C2] bg-[#FFF2F1] px-3 py-2 text-sm text-[#C92A2A]">
+                  <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />{formError}
                 </div>
               )}
             </div>
-            <div className="flex gap-3 mt-6">
-              <Dialog.Close className="flex-1 px-4 py-2 border border-gray-200 rounded-lg text-sm hover:bg-gray-50">取消</Dialog.Close>
-              <button onClick={handleSave} className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm hover:bg-blue-700 transition-colors">
-                {editingId ? '保存' : '创建'}
+            <div className="mt-6 flex gap-3">
+              <Dialog.Close disabled={saving} className="flat-btn-secondary flex-1 px-4">取消</Dialog.Close>
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={saving}
+                className="flat-btn-primary flex-1 px-4"
+              >
+                {saving ? '正在保存…' : editingId ? '保存修改' : '创建课程'}
               </button>
             </div>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
 
-      {/* Delete Confirm */}
-      <Dialog.Root open={!!deleteConfirm} onOpenChange={o => !o && setDeleteConfirm(null)}>
+      <Dialog.Root open={!!deleteConfirm} onOpenChange={open => { if (!open && !deleting) { setDeleteConfirm(null); setDeleteError(''); } }}>
         <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 bg-black/40 z-50" />
-          <Dialog.Content className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-white rounded-2xl shadow-2xl z-50 w-full max-w-sm p-6">
-            <Dialog.Title className="text-lg text-gray-900 mb-2">确认删除课程</Dialog.Title>
-            <p className="text-sm text-gray-500 mb-5">删除课程将同时删除该课程的所有作业和提交记录，此操作不可撤销。</p>
+          <Dialog.Overlay className="flat-dialog-overlay fixed inset-0 z-50 bg-[#1F2329]/35" />
+          <Dialog.Content className="flat-dialog fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 p-5 sm:p-6">
+            <Dialog.Title className="mb-2 text-lg font-semibold text-[#1F2329]">删除课程</Dialog.Title>
+            <Dialog.Description className="mb-4 text-sm leading-6 text-[#646A73]">
+              {deleteTarget ? (
+                <>将删除“{deleteTarget.name}”（{deleteTarget.semester}，{getClassName(deleteTarget.classId)}），并影响 {deleteAssignments.length} 项作业及其全部提交记录。此操作不可撤销。</>
+              ) : '目标课程已不存在，请刷新列表。'}
+            </Dialog.Description>
+            <div className="mb-4 rounded-md border border-[#FFE2C2] bg-[#FFF7ED] px-3 py-2 text-sm text-[#B25E09]">
+              如只是结束课程，建议先导出作业提交回执和附件，再执行删除。当前页面按需加载作业但未加载提交列表，因此不显示未经加载的提交数量。
+            </div>
+            {deleteError && <div role="alert" className="flat-notice-enter mb-4 rounded-md border border-[#F8C4C2] bg-[#FFF2F1] px-3 py-2 text-sm text-[#C92A2A]">{deleteError}</div>}
             <div className="flex gap-3">
-              <Dialog.Close className="flex-1 px-4 py-2 border border-gray-200 rounded-lg text-sm hover:bg-gray-50">取消</Dialog.Close>
+              <Dialog.Close disabled={deleting} className="flat-btn-secondary flex-1 px-4">取消</Dialog.Close>
               <button
-                onClick={() => { if (deleteConfirm) deleteCourse(deleteConfirm); setDeleteConfirm(null); }}
-                className="flex-1 px-4 py-2 bg-red-600 text-white rounded-lg text-sm hover:bg-red-700 transition-colors"
+                type="button"
+                onClick={handleDelete}
+                disabled={deleting || !deleteTarget}
+                className="min-h-11 flex-1 rounded-md bg-[#F54A45] px-4 py-2 text-sm text-white hover:bg-[#C92A2A] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                确认删除
+                {deleting ? '正在删除…' : '确认删除课程'}
               </button>
             </div>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
+      <ExportJobsDialog
+        open={!!exportScope}
+        onOpenChange={open => { if (!open) setExportScope(null); }}
+        scopeType="course"
+        scopeId={exportScope?.id || ''}
+        scopeName={exportScope?.name || ''}
+      />
     </div>
   );
 }
