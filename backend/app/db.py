@@ -1,21 +1,34 @@
-"""数据库引擎、会话工厂与声明式基类。
+"""Database engine, sessions, and empty-database initialization.
 
-本模块提供最小化的持久化基础设施：
+The application supports SQLite for local/default deployments and PostgreSQL
+through the optional ``postgresql+psycopg://`` driver.  PostgreSQL is never
+required for tests or for an existing SQLite deployment.
 
-* :class:`Base` —— 所有 ORM 模型共享的声明式基类（SQLAlchemy 2.x 风格）。
-* :func:`create_db_engine` —— 构造 :class:`~sqlalchemy.engine.Engine`，默认指向
-  内存 SQLite，便于测试；生产可传入 MySQL/PostgreSQL 连接串。
-* :func:`create_session_factory` —— 基于引擎构造 :class:`sessionmaker`。
-* :func:`create_all` / :func:`drop_all` —— 依据模型元数据创建/删除全部表。
+Startup safety
+--------------
 
-后续仓储层（task 4.2）将复用这里的会话工厂与基类，因此本模块刻意保持精简，
-不绑定任何具体业务逻辑。
+``create_all`` deliberately initializes **only an empty database**.  If any
+table already exists, it performs no DDL.  This is important because importing
+``app.api.deps`` runs the initializer on application startup: an existing
+business database must never be altered by a simple code deployment.  Schema
+extensions and indexes for existing databases are applied only through the
+explicit ``app.migrate_database`` command.
+
+Creation of a new database is serialized.  PostgreSQL uses a transaction-scoped
+advisory lock; SQLite uses ``BEGIN IMMEDIATE``.  Multiple application instances
+can therefore start concurrently against an empty database without racing on
+``CREATE TABLE`` statements.
 """
 
 from __future__ import annotations
 
-from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+import os
+from contextlib import contextmanager
+from typing import Iterator
+
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -26,43 +39,60 @@ __all__ = [
     "create_session_factory",
     "create_all",
     "drop_all",
+    "normalize_database_url",
+    "schema_has_any_table",
 ]
 
 
 class Base(DeclarativeBase):
-    """所有 ORM 模型的声明式基类。
+    """Shared declarative base for all ORM models."""
 
-    采用 SQLAlchemy 2.x 推荐的 :class:`DeclarativeBase` + ``Mapped`` /
-    ``mapped_column`` 注解式映射风格。
+
+DEFAULT_DATABASE_URL = "sqlite+pysqlite:///:memory:"
+_POSTGRES_INIT_LOCK_ID = 0x484F4D45574F524B  # "HOMEWORK", within signed bigint
+
+
+def normalize_database_url(database_url: str) -> str:
+    """Normalize supported database URLs.
+
+    ``postgresql://`` is accepted for operator convenience but is rewritten to
+    use the explicitly supported psycopg 3 dialect.  SQLite URLs are preserved.
     """
 
-
-# 默认使用内存 SQLite，零依赖、适合单元/属性测试。
-DEFAULT_DATABASE_URL = "sqlite+pysqlite:///:memory:"
+    value = database_url.strip()
+    if value.startswith("postgresql://"):
+        return "postgresql+psycopg://" + value[len("postgresql://") :]
+    return value
 
 
 def create_db_engine(database_url: str = DEFAULT_DATABASE_URL, *, echo: bool = False) -> Engine:
-    """创建数据库引擎。
+    """Create a SQLAlchemy engine for SQLite or PostgreSQL.
 
-    Args:
-        database_url: SQLAlchemy 连接串。默认指向内存 SQLite。
-        echo: 是否回显 SQL 语句，调试时可置为 ``True``。
-
-    Returns:
-        已配置的 :class:`~sqlalchemy.engine.Engine` 实例。
+    SQLite keeps ``check_same_thread=False`` for FastAPI/test clients and uses a
+    shared ``StaticPool`` for in-memory databases.  PostgreSQL uses the psycopg
+    driver, pre-ping, and a bounded pool suitable for a single application
+    process.
     """
+
+    database_url = normalize_database_url(database_url)
     connect_args: dict[str, object] = {}
     engine_kwargs: dict[str, object] = {}
+
     if database_url.startswith("sqlite"):
-        # SQLite 在多线程场景需要放宽线程检查（如 FastAPI/TestClient）。
         connect_args["check_same_thread"] = False
-        # 内存 SQLite（``:memory:``）每个连接都是独立的数据库；在多线程/连接池
-        # 场景下，不同连接会看到不同的空库（导致 "no such table"）。使用
-        # StaticPool 让全程共用同一连接与同一内存库，使建表与播种的数据对所有
-        # 请求线程可见。基于文件的 SQLite 与其它数据库不受影响。
         if ":memory:" in database_url or "mode=memory" in database_url:
             engine_kwargs["poolclass"] = StaticPool
-    return create_engine(
+    elif database_url.startswith("postgresql+psycopg"):
+        engine_kwargs.update(
+            pool_pre_ping=True,
+            pool_size=int(os.getenv("DATABASE_POOL_SIZE", "5")),
+            max_overflow=int(os.getenv("DATABASE_MAX_OVERFLOW", "10")),
+            pool_recycle=int(os.getenv("DATABASE_POOL_RECYCLE_SECONDS", "1800")),
+        )
+    elif database_url.startswith("postgresql"):
+        raise ValueError("PostgreSQL 必须使用 postgresql+psycopg:// 连接串")
+
+    engine = create_engine(
         database_url,
         echo=echo,
         future=True,
@@ -70,9 +100,21 @@ def create_db_engine(database_url: str = DEFAULT_DATABASE_URL, *, echo: bool = F
         **engine_kwargs,
     )
 
+    if engine.dialect.name == "sqlite":
+        @event.listens_for(engine, "connect")
+        def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys=ON")
+            finally:
+                cursor.close()
+
+    return engine
+
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:
-    """基于引擎构造会话工厂。"""
+    """Build the application session factory."""
+
     return sessionmaker(
         bind=engine,
         autoflush=False,
@@ -82,70 +124,138 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     )
 
 
+def _has_any_table(connection: Connection) -> bool:
+    return bool(inspect(connection).get_table_names())
+
+
+def schema_has_any_table(engine: Engine) -> bool:
+    """Return whether the database has any user table without changing it."""
+
+    with engine.connect() as connection:
+        return _has_any_table(connection)
+
+
 def create_all(engine: Engine) -> None:
-    """依据全部 ORM 模型的元数据在目标库中创建表，并执行轻量列迁移。"""
-    # 延迟导入模型以确保其在元数据中完成注册，同时避免模块级循环导入。
-    from app import models  # noqa: F401  (import for side effect: model registration)
+    """Initialize a brand-new empty database, never migrate an existing one.
 
-    Base.metadata.create_all(engine)
-    _run_lightweight_migrations(engine)
-
-
-def _run_lightweight_migrations(engine: Engine) -> None:
-    """为已存在的旧库补充新增列、移除过时约束（幂等）。
-
-    ``create_all`` 不会修改已存在表的结构，因此对旧库需手动迁移：
-
-    1. 为 ``users`` 表补充 ``email_verified`` 列（默认 0=未验证）。
-    2. 移除 ``users`` 表上过时的全局唯一约束（``uq_users_account`` /
-       ``uq_users_student_id``）——新模型允许学号跨校重复、account 由应用层按角色
-       校验唯一。SQLite 无法直接 DROP 约束，故通过「建新表 -> 拷贝数据 -> 替换」重建。
+    The function imports models lazily so all tables (including the optional
+    identity-key extension tables) are present in ``Base.metadata``.  Existing
+    databases are left byte-for-byte unchanged.  Use
+    ``python -m app.migrate_database upgrade`` for explicit extension/index
+    upgrades.
     """
-    from sqlalchemy import inspect, text
 
-    inspector = inspect(engine)
-    if "users" not in inspector.get_table_names():
+    # Register all core and extension models before inspecting metadata.
+    from app import models  # noqa: F401  (import for model registration)
+    from app.db_constraints import identity_tables_in, remember_identity_tables
+
+    if engine.dialect.name == "postgresql":
+        _create_empty_postgres_database(engine)
+        return
+    if engine.dialect.name == "sqlite":
+        _create_empty_sqlite_database(engine)
         return
 
-    columns = {c["name"] for c in inspector.get_columns("users")}
-    if "email_verified" not in columns:
-        with engine.begin() as conn:
-            conn.execute(
-                text("ALTER TABLE users ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT 0")
+    # Non-primary dialects: retain SQLAlchemy's checkfirst behavior only for a
+    # completely empty database.
+    if schema_has_any_table(engine):
+        with engine.connect() as connection:
+            remember_identity_tables(
+                engine,
+                identity_tables_in(inspect(connection).get_table_names()),
             )
-    if "avatar" not in columns:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE users ADD COLUMN avatar TEXT"))
-
-    # 检测过时唯一约束，若存在则重建 users 表（仅 SQLite 需要此处理）。
-    if engine.dialect.name == "sqlite":
-        uniques = {uc["name"] for uc in inspect(engine).get_unique_constraints("users")}
-        if {"uq_users_account", "uq_users_student_id"} & uniques:
-            _rebuild_users_table_without_unique(engine)
+        return
+    Base.metadata.create_all(engine, checkfirst=True)
+    remember_identity_tables(engine, True)
 
 
-def _rebuild_users_table_without_unique(engine: Engine) -> None:
-    """重建 SQLite ``users`` 表以移除过时唯一约束，保留全部数据。"""
-    from sqlalchemy import text
+def _create_empty_postgres_database(engine: Engine) -> None:
+    from app.db_constraints import identity_tables_in, remember_identity_tables
 
-    with engine.begin() as conn:
-        # 读取现有列顺序，保证拷贝时列对齐。
-        rows = conn.execute(text("PRAGMA table_info(users)")).fetchall()
-        col_names = [r[1] for r in rows]
-        cols_csv = ", ".join(col_names)
-        conn.execute(text("PRAGMA foreign_keys=OFF"))
-        conn.execute(text("ALTER TABLE users RENAME TO users_old"))
-        # 依据当前模型重新建表（无 account/student_id 唯一约束）。
-        Base.metadata.tables["users"].create(bind=conn)
-        conn.execute(
-            text(f"INSERT INTO users ({cols_csv}) SELECT {cols_csv} FROM users_old")
+    with engine.begin() as connection:
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": _POSTGRES_INIT_LOCK_ID},
         )
-        conn.execute(text("DROP TABLE users_old"))
-        conn.execute(text("PRAGMA foreign_keys=ON"))
+        if _has_any_table(connection):
+            remember_identity_tables(
+                engine,
+                identity_tables_in(inspect(connection).get_table_names()),
+            )
+            return
+        Base.metadata.create_all(bind=connection, checkfirst=True)
+        remember_identity_tables(engine, True)
+
+
+def _create_empty_sqlite_database(engine: Engine) -> None:
+    from app.db_constraints import identity_tables_in, remember_identity_tables
+
+    # Fast read-only probe avoids taking a write lock for the common case of an
+    # already initialized database.
+    if schema_has_any_table(engine):
+        with engine.connect() as connection:
+            remember_identity_tables(
+                engine,
+                identity_tables_in(inspect(connection).get_table_names()),
+            )
+        return
+
+    with engine.connect() as connection:
+        try:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            if _has_any_table(connection):
+                remember_identity_tables(
+                    engine,
+                    identity_tables_in(inspect(connection).get_table_names()),
+                )
+                connection.rollback()
+                return
+            Base.metadata.create_all(bind=connection, checkfirst=True)
+            remember_identity_tables(engine, True)
+            connection.commit()
+        except OperationalError:
+            connection.rollback()
+            # Another process may have finished first.  If so, startup can
+            # continue without applying any further DDL.
+            if _has_any_table(connection):
+                remember_identity_tables(
+                    engine,
+                    identity_tables_in(inspect(connection).get_table_names()),
+                )
+                return
+            raise
+
+
+@contextmanager
+def explicit_schema_transaction(engine: Engine) -> Iterator[Connection]:
+    """Open an explicit migration transaction with a cross-process lock.
+
+    This helper is used only by migration/admin commands, never by app import.
+    PostgreSQL uses an advisory transaction lock; SQLite uses ``BEGIN
+    IMMEDIATE`` so concurrent migration invocations are serialized.
+    """
+
+    with engine.connect() as connection:
+        try:
+            if engine.dialect.name == "postgresql":
+                connection.execute(
+                    text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                    {"lock_id": _POSTGRES_INIT_LOCK_ID + 1},
+                )
+            elif engine.dialect.name == "sqlite":
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+            else:
+                connection.begin()
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
 
 
 def drop_all(engine: Engine) -> None:
-    """删除全部 ORM 模型对应的表（主要用于测试清理）。"""
+    """Drop all ORM tables (test/reset helper only)."""
+
     from app import models  # noqa: F401
 
     Base.metadata.drop_all(engine)

@@ -199,6 +199,20 @@ def next_attempt_schedule(
     return [interval_seconds] * max_retries
 
 
+def _configured_credential(value: Optional[str], env_name: str) -> Optional[str]:
+    """Return a non-empty credential without treating ``""`` as configured.
+
+    Environment files commonly define unused SMTP fields as empty strings.  A
+    credential must therefore be both present and non-blank.  Password content
+    itself is preserved exactly; only the all-whitespace sentinel is rejected.
+    """
+
+    resolved = value if value is not None else os.getenv(env_name)
+    if resolved is None or not resolved.strip():
+        return None
+    return resolved
+
+
 def _open_http_connect_socket(
     proxy_url: str, target_host: str, target_port: int, timeout: float
 ) -> socket.socket:
@@ -336,8 +350,12 @@ class EmailService:
         # 这些仅在使用默认 sender 时生效；构造/导入期不建立任何连接。
         self.smtp_host = smtp_host or os.getenv("SMTP_HOST", "localhost")
         self.smtp_port = smtp_port or int(os.getenv("SMTP_PORT", "25"))
-        self.smtp_username = smtp_username or os.getenv("SMTP_USERNAME")
-        self.smtp_password = smtp_password or os.getenv("SMTP_PASSWORD")
+        self.smtp_username = _configured_credential(
+            smtp_username, "SMTP_USERNAME"
+        )
+        self.smtp_password = _configured_credential(
+            smtp_password, "SMTP_PASSWORD"
+        )
         self.smtp_proxy = smtp_proxy or os.getenv("SMTP_PROXY")
 
         # TLS 模式：auto / ssl（隐式 TLS）/ starttls / none。
@@ -423,15 +441,19 @@ class EmailService:
         # 延迟导入：避免导入期对 aiosmtplib 产生硬依赖/副作用。
         import aiosmtplib
 
+        # Only send an authentication pair when both values are configured.
+        # Passing empty strings makes aiosmtplib attempt AUTH even though callers
+        # and env files intend to use an unauthenticated SMTP server.
         send_kwargs: dict[str, object] = {
             "hostname": self.smtp_host,
             "port": self.smtp_port,
-            "username": self.smtp_username,
-            "password": self.smtp_password,
             "use_tls": self.smtp_use_tls,
             "start_tls": self.smtp_start_tls,
             "validate_certs": not self.smtp_allow_invalid_certs,
         }
+        if self.smtp_username is not None and self.smtp_password is not None:
+            send_kwargs["username"] = self.smtp_username
+            send_kwargs["password"] = self.smtp_password
         # 允许无效证书时，提供一个不校验主机名/证书链的 SSL 上下文，
         # 以兼容自签名或主机名不匹配的 SMTP 服务（需求：SMTP_ALLOW_INVALID_CERTS）。
         if self.smtp_allow_invalid_certs:

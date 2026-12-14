@@ -46,9 +46,10 @@ from app.db import (
     create_session_factory,
 )
 from app.repository import Repository
-from app.services.auth_service import AuthService
+from app.services.auth_service import SECRET_KEY, AuthService
 from app.services.captcha_service import CaptchaService
 from app.services.email_verification_service import EmailVerificationService
+from app.services.shared_auth_state import SharedAuthState
 
 __all__ = [
     "CurrentUser",
@@ -74,11 +75,13 @@ __all__ = [
 
 @dataclass(frozen=True)
 class CurrentUser:
-    """已认证用户的请求级上下文。"""
+    """已认证用户的请求级上下文（角色和验证状态来自数据库当前值）。"""
 
     role: str
     account: str
     user_id: str
+    email_verified: bool = True
+    session_id: Optional[str] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -149,18 +152,6 @@ def _default_email_service() -> EmailService:
     return EmailService()
 
 
-@lru_cache(maxsize=1)
-def _default_captcha_service() -> CaptchaService:
-    """构造（并缓存）进程级验证码服务，使生成与校验共享同一内存存储。"""
-    return CaptchaService()
-
-
-@lru_cache(maxsize=1)
-def _default_email_verification_service() -> EmailVerificationService:
-    """构造（并缓存）进程级邮箱验证码服务。"""
-    return EmailVerificationService()
-
-
 def get_storage_service() -> StorageService:
     return _default_storage_service()
 
@@ -169,12 +160,22 @@ def get_email_service() -> EmailService:
     return _default_email_service()
 
 
-def get_captcha_service() -> CaptchaService:
-    return _default_captcha_service()
+def get_captcha_service(
+    repository: Repository = Depends(get_repository),
+) -> CaptchaService:
+    """验证码服务绑定当前请求数据库，共享 TTL 状态跨实例生效。"""
+    return CaptchaService(
+        SharedAuthState(repository.session, secret_key=SECRET_KEY)
+    )
 
 
-def get_email_verification_service() -> EmailVerificationService:
-    return _default_email_verification_service()
+def get_email_verification_service(
+    repository: Repository = Depends(get_repository),
+) -> EmailVerificationService:
+    """邮箱验证码服务绑定当前请求数据库，不使用进程内验证码字典。"""
+    return EmailVerificationService(
+        SharedAuthState(repository.session, secret_key=SECRET_KEY)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -187,19 +188,31 @@ def get_current_user(
     auth_service: AuthService = Depends(get_auth_service),
     now: datetime = Depends(now_provider),
 ) -> CurrentUser:
-    """解析并校验 Bearer 令牌，注入当前用户上下文；失败返回 401。"""
+    """解析令牌并一次查询复核服务端会话、账户与当前凭据。
+
+    新令牌必须同时满足：签名/过期有效、服务端会话未撤销未过期、账户仍存在、
+    密码非空、角色/账号未变化、密码与邮箱指纹未变化。可由并发请求安全复用。
+    """
     token = parse_bearer_token(authorization)
     result = auth_service.verify_token(token, now=now)
-    if not result.ok:
+    authenticated = auth_service.authenticate_token(result, now=now)
+    if authenticated is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={
                 "error_code": ErrorCode.UNAUTHENTICATED.value,
-                "message": "未认证：令牌缺失、无效或已过期",
+                "message": "未认证：令牌缺失、无效、过期、已撤销或账户状态已变化",
             },
             headers={"WWW-Authenticate": "Bearer"},
         )
-    return CurrentUser(role=result.role, account=result.account, user_id=result.user_id)
+    user = authenticated.user
+    return CurrentUser(
+        role=user.role,
+        account=user.account,
+        user_id=user.id,
+        email_verified=bool(user.email_verified),
+        session_id=authenticated.session_id,
+    )
 
 
 def require_roles(*roles: str) -> Callable[..., CurrentUser]:
@@ -213,6 +226,16 @@ def require_roles(*roles: str) -> Callable[..., CurrentUser]:
                 detail={
                     "error_code": ErrorCode.FORBIDDEN.value,
                     "message": "权限不足：当前角色无权访问该资源",
+                },
+            )
+        # 未验证学生只能访问 /me 与邮箱验证接口；这些接口使用
+        # get_current_user，不经过本门控。
+        if current_user.role == "student" and not current_user.email_verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error_code": ErrorCode.FORBIDDEN.value,
+                    "message": "请先完成邮箱验证后再访问业务数据",
                 },
             )
         return current_user

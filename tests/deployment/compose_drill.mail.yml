@@ -1,0 +1,137 @@
+# Opt-in SMTP/API-driver overlay for an isolated deployment drill.
+# It must be used with an explicit synthetic env file; it never reads .env*.
+# The main multi-instance file keeps its normal publish behavior.  Only this
+# drill overlay pins the frontend publish to host loopback.
+x-drill-auth-environment: &drill-auth-environment
+  SMTP_HOST: smtp-capture-auth
+  SMTP_PORT: "587"
+  SMTP_USERNAME: ${DRILL_SMTP_USERNAME:?set DRILL_SMTP_USERNAME}
+  SMTP_PASSWORD: ${DRILL_SMTP_PASSWORD:?set DRILL_SMTP_PASSWORD}
+  SMTP_FROM: no-reply@drill.invalid
+  SMTP_TLS: starttls
+  SMTP_ALLOW_INVALID_CERTS: "false"
+  SMTP_PROXY: ""
+  SSL_CERT_FILE: /run/drill-certs/ca.crt
+
+x-smtp-capture-common: &smtp-capture-common
+  image: ${BACKEND_IMAGE:-homework-upload-system-backend:local}
+  restart: "no"
+  volumes:
+    - "${DRILL_SMTP_SCRIPT:?set DRILL_SMTP_SCRIPT}:/drill/smtp_capture.py:ro"
+    - "${DRILL_CERT_DIR:?set DRILL_CERT_DIR}:/run/drill-certs:ro"
+  healthcheck:
+    test:
+      - CMD-SHELL
+      - >-
+        python -c "import socket; s=socket.create_connection(('127.0.0.1',587),2);
+        assert s.recv(3)==b'220'; s.close()"
+    interval: 2s
+    timeout: 3s
+    retries: 30
+    start_period: 2s
+
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:${DRILL_POSTGRES_PORT:?set DRILL_POSTGRES_PORT}:5432"
+
+  smtp-capture-auth:
+    <<: *smtp-capture-common
+    command:
+      - python
+      - /drill/smtp_capture.py
+      - --host
+      - 0.0.0.0
+      - --port
+      - "587"
+      - --cert
+      - /run/drill-certs/server.crt
+      - --key
+      - /run/drill-certs/server.key
+      - --output
+      - /capture
+      - --auth-mode
+      - required
+    environment:
+      DRILL_SMTP_USERNAME: ${DRILL_SMTP_USERNAME:?set DRILL_SMTP_USERNAME}
+      DRILL_SMTP_PASSWORD: ${DRILL_SMTP_PASSWORD:?set DRILL_SMTP_PASSWORD}
+    volumes:
+      - "${DRILL_SMTP_SCRIPT:?set DRILL_SMTP_SCRIPT}:/drill/smtp_capture.py:ro"
+      - "${DRILL_CERT_DIR:?set DRILL_CERT_DIR}:/run/drill-certs:ro"
+      - smtp_capture_auth_data:/capture
+
+  smtp-capture-noauth:
+    <<: *smtp-capture-common
+    command:
+      - python
+      - /drill/smtp_capture.py
+      - --host
+      - 0.0.0.0
+      - --port
+      - "587"
+      - --cert
+      - /run/drill-certs/server.crt
+      - --key
+      - /run/drill-certs/server.key
+      - --output
+      - /capture
+      - --auth-mode
+      - none
+    volumes:
+      - "${DRILL_SMTP_SCRIPT:?set DRILL_SMTP_SCRIPT}:/drill/smtp_capture.py:ro"
+      - "${DRILL_CERT_DIR:?set DRILL_CERT_DIR}:/run/drill-certs:ro"
+      - smtp_capture_noauth_data:/capture
+
+  backend:
+    environment:
+      <<: *drill-auth-environment
+    volumes:
+      - "${DRILL_CERT_DIR:?set DRILL_CERT_DIR}/ca.crt:/run/drill-certs/ca.crt:ro"
+
+  export-worker:
+    environment:
+      <<: *drill-auth-environment
+    volumes:
+      - "${DRILL_CERT_DIR:?set DRILL_CERT_DIR}/ca.crt:/run/drill-certs/ca.crt:ro"
+
+  frontend:
+    ports: !override
+      - "127.0.0.1:${FRONTEND_PORT:?set FRONTEND_PORT}:80"
+
+  driver:
+    image: ${BACKEND_IMAGE:-homework-upload-system-backend:local}
+    profiles: ["drill"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+      smtp-capture-auth:
+        condition: service_healthy
+      smtp-capture-noauth:
+        condition: service_healthy
+    environment:
+      <<: *drill-auth-environment
+      DRILL_SMTP_USERNAME: ${DRILL_SMTP_USERNAME:?set DRILL_SMTP_USERNAME}
+      DRILL_SMTP_PASSWORD: ${DRILL_SMTP_PASSWORD:?set DRILL_SMTP_PASSWORD}
+      ADMIN_ACCOUNT: ${ADMIN_ACCOUNT:?set ADMIN_ACCOUNT}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
+      DRILL_STUDENT_PASSWORD: ${DRILL_STUDENT_PASSWORD:?set DRILL_STUDENT_PASSWORD}
+      DRILL_STUDENT_NEW_PASSWORD: ${DRILL_STUDENT_NEW_PASSWORD:?set DRILL_STUDENT_NEW_PASSWORD}
+      DRILL_STATE_FILE: /state/state.json
+      DRILL_EVIDENCE_FILE: /state/evidence.json
+      DRILL_CAPTURE_DIR: /capture-auth
+      DRILL_NOAUTH_CAPTURE_DIR: /capture-noauth
+    entrypoint: ["python"]
+    command: ["/drill/compose_drill_api.py", "--help"]
+    volumes:
+      - "${DRILL_API_SCRIPT:?set DRILL_API_SCRIPT}:/drill/compose_drill_api.py:ro"
+      - "${DRILL_STATE_DIR:?set DRILL_STATE_DIR}:/state"
+      - "${DRILL_CERT_DIR:?set DRILL_CERT_DIR}:/run/drill-certs:ro"
+      - smtp_capture_auth_data:/capture-auth:ro
+      - smtp_capture_noauth_data:/capture-noauth:ro
+
+volumes:
+  smtp_capture_auth_data:
+  smtp_capture_noauth_data:

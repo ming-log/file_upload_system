@@ -20,7 +20,8 @@
 * 数据库连接串复用应用逻辑：优先环境变量 ``DATABASE_URL``，缺省回退到
   ``backend/homework.db``（文件 SQLite）。
 * **幂等**：若目标账号已存在，或系统内已存在任意管理员，则跳过创建并提示。
-* 密码以明文存储（与现有登录校验逻辑一致），请使用强密码并妥善保管。
+* 新创建的管理员初始密码以 Argon2id 哈希存储；历史明文账号不会被本命令自动
+  迁移，需使用 ``python -m app.migrate_passwords`` 在离线副本上显式执行。
 """
 
 from __future__ import annotations
@@ -33,7 +34,9 @@ import sys
 from app.config import load_app_env
 from app.core.clock import now_cn_naive
 from app.db import create_all, create_db_engine, create_session_factory
+from app.db_constraints import DatabaseConstraintConflict
 from app.repository import Repository
+from app.services.password_service import hash_password, password_validation_error
 
 #: 默认数据库连接串：与 app.api.deps 保持一致（文件 SQLite，持久化）。
 _DEFAULT_SQLITE = "sqlite+pysqlite:///./homework.db"
@@ -74,8 +77,9 @@ def create_initial_admin(
     if not account.strip():
         print("账号不能为空。", file=sys.stderr)
         return 2
-    if not password:
-        print("密码不能为空。", file=sys.stderr)
+    password_error = password_validation_error(password)
+    if password_error is not None:
+        print(password_error + "。", file=sys.stderr)
         return 2
 
     engine = create_db_engine(database_url)
@@ -87,23 +91,29 @@ def create_initial_admin(
         repo = Repository(session)
 
         # 幂等：账号已存在则跳过。
-        if repo.get_user_by_account(account) is not None:
-            print(f"账号 '{account}' 已存在，跳过创建。")
+        if repo.get_user_by_account(
+            account, roles=("admin", "teacher")
+        ) is not None:
+            print(f"教职工账号 '{account}' 已存在，跳过创建。")
             return 0
         # 幂等：系统内已存在任意管理员则跳过（避免重复创建多个初始管理员）。
         if repo.list_users(roles=["admin"]):
             print("系统内已存在管理员账号，跳过创建。")
             return 0
 
-        with repo.transaction():
-            repo.create_user(
-                role="admin",
-                account=account,
-                name=name,
-                email=email,
-                password=password,
-                created_at=now_cn_naive(),
-            )
+        try:
+            with repo.transaction():
+                repo.create_user(
+                    role="admin",
+                    account=account,
+                    name=name,
+                    email=email,
+                    password=hash_password(password),
+                    created_at=now_cn_naive(),
+                )
+        except DatabaseConstraintConflict:
+            print(f"教职工账号 '{account}' 已存在，跳过创建。")
+            return 0
         print(f"已创建管理员账号：{account}")
         return 0
     finally:

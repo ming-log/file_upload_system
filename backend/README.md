@@ -1,176 +1,145 @@
-# 作业文件上传系统 — 后端
+# 作业提交系统后端
 
-基于 **Python + FastAPI + SQLAlchemy 2.x + Pydantic v2** 的后端服务。为对接前端
-（Figma 重写版）提供完整的增删改查 REST API。
+FastAPI + SQLAlchemy 2.x 后端，保留现有 REST 路径、数组响应和中文错误语义。管理员拥有全局权限，教师按本人班级/课程/作业隔离，学生只能访问本班任务和本人提交。完整生产部署见 [DEPLOY.md](../DEPLOY.md)，扩展参数与多实例边界见 [docs/extensions/deployment.md](../docs/extensions/deployment.md)。
 
-* 默认数据库：项目内文件 SQLite（`homework.db`），开箱即用、数据持久化。
-* 默认文件存储：本地磁盘（`uploaded_files/` 目录），零外部依赖。可经环境变量
-  `STORAGE_BACKEND=minio` 切换为 MinIO。
-* 已启用 CORS，默认放行本地前端端口（5173 / 3000）。
-* **时间统一为北京时间**（Asia/Shanghai, UTC+8）：所有业务时间（创建时间、截止
-  时间、提交时间，以及邮件/CSV/序列化输出）均以北京墙钟时间存储与展示，由
-  `app/core/clock.py` 统一提供，避免"存 UTC、显示本地"导致的 8 小时偏差。
+## 目录与能力
 
-## 目录结构
-
-```
+```text
 backend/
 ├── app/
-│   ├── main.py            # FastAPI 应用工厂（CORS、路由接入）
-│   ├── models.py          # ORM 模型（角色小写，多文件提交）
-│   ├── repository.py      # 全量 CRUD 仓储
-│   ├── core/              # 校验纯函数、错误模型
-│   ├── services/          # 认证服务（JWT）
-│   ├── adapters/          # 存储（本地磁盘 / MinIO）、邮件（SMTP）适配器
-│   └── api/               # 路由、依赖注入、序列化、错误映射
+│   ├── main.py                     # 应用工厂、CORS、健康检查
+│   ├── config.py                   # backend/.env 加载；真实环境变量优先
+│   ├── db.py                       # SQLite/PostgreSQL 引擎；仅空库初始化
+│   ├── db_constraints.py           # 身份键扩展表
+│   ├── migrate_database.py         # 显式升级、离线 SQLite -> PostgreSQL
+│   ├── migrate_passwords.py        # 离线历史明文密码迁移
+│   ├── create_admin.py             # 幂等创建首个管理员
+│   ├── export_worker.py            # 独立异步导出 worker
+│   ├── cleanup_resumable.py        # 断点上传超时清理
+│   ├── maintenance.py              # 附件盘点、重试与离线备份恢复 CLI
+│   ├── telemetry.py                # 无路径/查询串/正文的结构化请求指标
+│   ├── api/                        # 路由、权限范围、序列化、错误映射
+│   ├── services/                   # 认证、共享状态、传输、导出、维护
+│   └── adapters/                   # 本地磁盘/MinIO、SMTP
+├── tests/                          # 属性、单元、集成和数据库测试
+├── uvicorn-logging.json            # 生产日志配置：关闭 access logger，保留 telemetry/错误
 └── pyproject.toml
 ```
 
-## 环境准备
+### 认证与共享状态
+
+- 新密码使用 Argon2id；读接口不返回密码或哈希。历史明文仍可登录，但只在离线维护窗口显式迁移。
+- 图形验证码、邮箱验证码、冷却、限流、服务端会话和撤销水位保存在数据库 `ext_auth_*` 表；不使用进程内字典。
+- JWT 带 `sid` 和不可逆凭据指纹 `cred`；退出、撤销设备、改密/换邮箱后旧令牌失效。
+- 多实例必须共享同一 `DATABASE_URL` 和相同 `AUTH_SECRET_KEY`。扩展表在首次认证功能使用时独立、幂等创建；应用导入不会迁移业务库。
+- `/me/sessions` 可查看和撤销当前用户会话。邮箱验证成功会轮换令牌，前端先写入新令牌再读取 `/me`。
+
+### 提交、断点续传与导出
+
+- 原有 multipart 提交接口保留。学生可上传多个附件，服务端复核实际字节数、扩展名、数量和总大小。
+- `/submissions/resumable` 提供分片上传、续传、整单校验、幂等完成和取消；元数据库与分片位于 `UPLOAD_TEMP_DIR/resumable`，完成前重新校验班级和截止时间。
+- `/export-jobs` 默认单机由 Web 内有界线程池消费；多实例使用 `python -m app.export_worker`。任务使用数据库租约和 `claim_token` 原子领取，成品保存在共享 `EXPORT_JOB_DIR`。
+- 原有同步 ZIP 下载保留。新异步下载使用短时一次性 URL；数据库和响应不暴露内部路径或对象存储凭据。
+- `python -m app.maintenance` 默认只读盘点；实际删除必须同时传 `--execute --confirm-delete`。
+
+## 开发启动
+
+需要 Python 3.11+；项目 Docker 镜像使用 Python 3.12。默认文件 SQLite + 本地磁盘，无需外部服务。
 
 ```bash
+cd backend
 python -m venv .venv
-# Windows
-.venv\Scripts\activate
-pip install -e ".[test]"
+# Windows: .venv\Scripts\activate
+# macOS/Linux: source .venv/bin/activate
+python -m pip install -e ".[test]"
+python -m app.create_admin --account admin --email admin@example.invalid
+python -m uvicorn app.main:app --reload --port 8000
 ```
 
-## 运行
+- 健康检查：`GET /health`
+- OpenAPI：`GET /docs`
+- 管理员可通过 `/internal/observability` 查看内存聚合的请求、错误码、延迟、事件循环和进程资源快照；不写业务库。
+- PostgreSQL 驱动仅在需要时安装：`python -m pip install -e ".[postgres]"`；Docker 镜像默认包含。
+- 直接访问后端时路径不带 `/api`；Nginx 或 Vite 把浏览器 `/api/*` 去前缀后转发。
+- 开发 Compose 不自动创建管理员；新 volume 首次启动后执行一次 `python -m app.create_admin`。已有管理员时命令幂等跳过。
+- 生产容器和手工启动必须保持 `--no-access-log --log-config ./uvicorn-logging.json`：默认 access log 会记录下载 token 路径和名单查询串。应用 telemetry 只记录 request ID、路由模板、状态码、耗时和错误码，不含 URI 实际值、查询串、正文、Authorization 或账号。
 
-```bash
-uvicorn app.main:app --reload --port 8000
-```
+## 主要接口
 
-* 健康检查：`GET /health`
-* 接口文档：`http://localhost:8000/docs`
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /auth/schools`、`GET /auth/captcha` | 学校列表与图形验证码 |
+| `POST /auth/login/student`、`POST /auth/login/teacher` | 学生/教职工登录 |
+| `POST /auth/email/send-code`、`POST /auth/email/verify` | 邮箱验证/换邮箱/改密 |
+| `POST /auth/logout` | 撤销当前服务端会话 |
+| `GET /me`、`PUT /me`、`GET /me/sessions` | 当前用户、资料与会话 |
+| `DELETE /me/sessions/{id}`、`DELETE /me/sessions` | 撤销指定/其他会话 |
+| `POST /assignments/{id}/submissions` | 兼容 multipart 提交/整单重交 |
+| `POST /submissions/resumable` | 创建多文件断点上传 |
+| `GET /submissions/resumable/{uploadId}` | 查询已传分片和缺失分片 |
+| `PUT /submissions/resumable/{uploadId}/files/{fileId}/chunks/{index}` | 原始二进制分片上传 |
+| `POST /submissions/resumable/{uploadId}/verify` | 分片与整文件摘要校验 |
+| `POST /submissions/resumable/{uploadId}/complete` | 幂等完成并保存提交 |
+| `DELETE /submissions/resumable/{uploadId}` | 取消并清理暂存 |
+| `POST/GET /export-jobs` | 创建/列出当前用户异步导出任务 |
+| `POST /export-jobs/{id}/cancel`、`/retry` | 取消/重试任务 |
+| `POST /export-jobs/{id}/download-token` | 创建短时一次性下载 URL |
+| `GET /export-jobs/downloads/{token}` | 一次性下载成品 |
+| `/users`、`/classes`、`/courses`、`/assignments`、`/submissions` | 原数组接口及受控 CRUD |
 
-## 创建初始管理员
-
-系统不会自动播种任何账号，全新数据库需先创建一个管理员账号才能登录：
-
-```bash
-# 交互式输入密码（推荐，密码不会进入命令行历史）
-python -m app.create_admin --account admin --email admin@example.com
-
-# 或通过环境变量提供密码
-set ADMIN_PASSWORD=<强密码> && python -m app.create_admin --account admin
-```
-
-该命令幂等：若目标账号或任意管理员已存在则跳过。登录后即可在管理端创建教师、班级、课程与学生。
-
-## 主要 API
-
-| 方法 & 路径                                    | 说明                       | 角色            |
-| ---------------------------------------------- | -------------------------- | --------------- |
-| `GET /auth/schools`                            | 学校列表（学生登录下拉）   | 公共            |
-| `GET /auth/captcha`                            | 获取登录验证码             | 公共            |
-| `POST /auth/login/student`                     | 学生登录（校+学号+码）     | 公共            |
-| `POST /auth/login/teacher`                     | 教师/管理员登录            | 公共            |
-| `POST /auth/email/send-code`                   | 发送邮箱验证码             | 已登录          |
-| `POST /auth/email/verify`                      | 验证邮箱并改密             | 已登录          |
-| `GET /me`，`PUT /me`                            | 查看/更新个人基本信息      | 全部（本人）    |
-| `GET/POST /users`，`PUT/DELETE /users/{id}`    | 用户增删改查               | admin           |
-| `POST /users/batch`                            | 批量创建用户               | admin           |
-| `GET/POST /classes`，`PUT/DELETE /classes/{id}`| 班级增删改查               | teacher/admin   |
-| `GET/POST /classes/{id}/students`              | 班级学生列表/创建          | teacher/admin   |
-| `PUT/DELETE /students/{id}`，`GET /students`   | 学生改/删/全量列表         | teacher/admin   |
-| `POST /classes/{id}/students/batch`            | 批量导入学生               | teacher         |
-| `GET/POST /courses`，`PUT/DELETE /courses/{id}`| 课程增删改查               | teacher/admin   |
-| `GET/POST /assignments`，`PUT/DELETE /…/{id}`  | 作业增删改查               | teacher         |
-| `GET /submissions`                             | 提交记录（学生仅见自己）   | 全部            |
-| `POST /assignments/{id}/submissions`           | 学生上传作业（多文件）     | student         |
-| `GET /submissions/{id}/file?storageId=…`       | 下载提交文件               | 全部（学生仅自己）|
-| `GET /assignments/{id}/submissions/export`     | 导出作业全部提交（ZIP）    | teacher/admin   |
-| `GET /courses/{id}/submissions/export`         | 导出课程全部提交（ZIP）    | teacher/admin   |
+教师详情、写入、名单、附件和导出都执行对象级归属校验；角色变化、账号失效、密码清空或会话撤销会在下一次受保护请求生效。具体错误码与断点协议见 [sessions.md](../docs/extensions/sessions.md)、[resume.md](../docs/extensions/resume.md)、[export.md](../docs/extensions/export.md)。
 
 ## 环境变量
 
-敏感配置（MinIO / SMTP 凭据）集中在 `backend/.env`（已被 `.gitignore` 忽略），
-应用启动时自动加载（见 `app/config.py`）。模板见 `.env.example`，复制为 `.env`
-后填写真实值即可。真实环境变量优先于 `.env`，便于在容器/CI 中覆盖。
+应用加载 `backend/.env`，但已存在的真实环境变量优先。模板见 [.env.example](.env.example)；禁止提交或共享真实文件。
 
-| 变量                       | 默认值                              | 说明                              |
-| -------------------------- | ----------------------------------- | --------------------------------- |
-| `DATABASE_URL`             | `sqlite+pysqlite:///./homework.db`  | 数据库连接串                      |
-| `STORAGE_BACKEND`          | `local`                             | `local`（本地磁盘）或 `minio`     |
-| `STORAGE_DIR`              | `./uploaded_files`                  | 本地存储目录                      |
-| `MINIO_ENDPOINT`           | `localhost:9000`                    | MinIO 地址，可带 `http(s)://`     |
-| `MINIO_REGION`             | 空                                  | 区域（部分部署需要，如 `us-east-1`）|
-| `MINIO_ACCESS_KEY`         | `minioadmin`                        | MinIO Access Key                  |
-| `MINIO_SECRET_KEY`         | `minioadmin`                        | MinIO Secret Key                  |
-| `MINIO_BUCKET`             | `homework`                          | 存储桶名称                        |
-| `SMTP_HOST`                | `localhost`                         | SMTP 主机                         |
-| `SMTP_PORT`                | `25`                                | SMTP 端口（465 隐式 TLS / 587 STARTTLS） |
-| `SMTP_USERNAME`            | 空                                  | SMTP 用户名                       |
-| `SMTP_PASSWORD`            | 空                                  | SMTP 密码                         |
-| `SMTP_FROM`                | `no-reply@...local`                 | 发件人地址                        |
-| `SMTP_TLS`                 | `auto`                              | `auto`/`ssl`/`starttls`/`none`    |
-| `SMTP_ALLOW_INVALID_CERTS` | `false`                             | `true` 时跳过证书校验             |
-| `CORS_ORIGINS`             | 本地 5173/3000                      | 允许的前端来源（逗号分隔）        |
-| `AUTH_SECRET_KEY`          | 开发占位值                          | JWT 签名密钥（生产必改）          |
+| 分组 | 变量 |
+| --- | --- |
+| 运行 | `APP_ENV`、`AUTH_SECRET_KEY`、`AUTH_LEGACY_JWT_COMPAT`、`CORS_ORIGINS` |
+| Telemetry | `TELEMETRY_ENABLED`、`TELEMETRY_LOG_REQUESTS`、`TELEMETRY_EXPOSE_ENDPOINT`、`TELEMETRY_LOOP_INTERVAL_SECONDS`、`TELEMETRY_RESOURCE_CACHE_SECONDS` |
+| 数据库 | `DATABASE_URL`、`DATABASE_POOL_SIZE`、`DATABASE_MAX_OVERFLOW`、`DATABASE_POOL_RECYCLE_SECONDS` |
+| 存储 | `STORAGE_BACKEND`、`STORAGE_DIR`、`STORAGE_TIMEOUT_SECONDS`、`STORAGE_IO_CONCURRENCY` |
+| 上传 | `SUBMISSION_MAX_FILES`、`SUBMISSION_MAX_TOTAL_MB`、`SUBMISSION_MAX_REQUEST_MB`、`SUBMISSION_CHUNK_SIZE_MB`、`SUBMISSION_COMMENT_MAX_CHARS` |
+| 断点续传 | `UPLOAD_TEMP_DIR`、`SUBMISSION_RESUME_CHUNK_MB`、`SUBMISSION_RESUME_MAX_CHUNKS`、`SUBMISSION_RESUME_TTL_SECONDS` |
+| 导出 | `EXPORT_TEMP_DIR`、`EXPORT_JOB_DIR`、`EXPORT_MAX_MB`、`EXPORT_TIMEOUT_SECONDS`、`EXPORT_CHUNK_SIZE_MB`、`EXPORT_JOB_*` |
+| 维护 | `MAINTENANCE_STATE_DIR`、`MAINTENANCE_ORPHAN_RETENTION_SECONDS`、`MAINTENANCE_TASK_MAX_ATTEMPTS`、`MAINTENANCE_TASK_LEASE_SECONDS` |
+| MinIO | `MINIO_ENDPOINT`、`MINIO_REGION`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`MINIO_BUCKET`、`MINIO_SECURE`、`MINIO_NETWORK_TIMEOUT_SECONDS` |
+| SMTP | `SMTP_HOST`、`SMTP_PORT`、`SMTP_USERNAME`、`SMTP_PASSWORD`、`SMTP_FROM`、`SMTP_TLS`、`SMTP_ALLOW_INVALID_CERTS`、`SMTP_PROXY` |
 
-## 登录与邮箱验证
+生产要求 `AUTH_SECRET_KEY` 至少 32 字符；多实例的所有 Web/worker 必须一致。完整默认值见 [扩展部署参数表](../docs/extensions/deployment.md#2-实际配置参数)。
 
-登录分两类：
+## 数据库与迁移安全
 
-* **学生登录**（默认）：`POST /auth/login/student`，提交 `school`（下拉，取自
-  `GET /auth/schools` 的已建班级学校去重）+ `studentId` + `password` + 图形验证码
-  （`captchaId`/`captcha`）。**学号仅在同一学校内唯一**，不同学校可重复，故需配合
-  学校定位学生。
-* **教师/管理员登录**：`POST /auth/login/teacher`，账号 + 密码，**无需验证码**。
-  管理员也走此入口（前端显示「教师登录」）。
+- SQLite 是默认后端；PostgreSQL 使用 `postgresql+psycopg://`。
+- `create_all()` 只在数据库完全没有表时初始化新库。已有库的导入/启动不补列、不建索引、不清理数据。
+- 已有库的身份键和查询索引使用显式 `python -m app.migrate_database upgrade --database-url ...`。先备份、停写并在副本演练。
+- 新库可自动建立核心表和身份键扩展表；认证/导出扩展表按首次功能使用惰性创建。
+- 离线 SQLite 复制到全新 PostgreSQL、密码迁移和回滚步骤见 [升级指南](../docs/upgrade-guide.md)。
 
-`GET /auth/captcha` 返回 `{ captchaId, image }`（SVG data URL）。验证码一次性、
-5 分钟过期、不区分大小写。
+## 隔离测试
 
-**学生与教师首次登录强制邮箱验证 + 改密**（管理员豁免）：登录返回的用户信息含
-`emailVerified`。为 `false` 时前端引导其完成：
+后端测试只能复制 `app`、`tests`、`pyproject.toml` 到独立 `/tmp` 目录，不复制 `.env*`，不连接现有业务库、真实 SMTP 或生产服务：
 
-* `POST /auth/email/send-code`（需令牌）：向学生邮箱发送 6 位验证码（10 分钟有效）。
-* `POST /auth/email/verify`（需令牌）：提交 `code` + `newPassword`，校验通过后标记
-  邮箱已验证并修改密码，方可进入系统。
-
-> JWT 主体（`sub`）使用全局唯一的 `user.id`（学生账号即学号已不再全局唯一）。
-
-## 个人中心
-
-* `GET /me` / `PUT /me`：当前登录用户查看与更新自己的基本信息。
-  * **可改**：头像 `avatar`（base64 data URL）、电子邮箱 `email`；姓名 `name` 仅
-    教师/管理员可改。
-  * **不可改**：学号、姓名（学生）、学校、班级——由学校统一维护，仅展示。
-  * 修改邮箱会重置 `emailVerified`（需重新验证）。
-* 修改密码：任意用户均可通过「邮箱验证码 + 新密码」修改，复用
-  `POST /auth/email/send-code` 与 `POST /auth/email/verify`。
-  前端入口在侧边栏底部「个人中心」。
-
-## 邮件通知
-
-学生提交或修改作业后，系统通过 SMTP 主动向学生邮箱发送通知（异步执行，发送失败
-不影响提交结果）。用户/学生的**邮箱为必填项**。
-
-## 文件存储组织与提交导出
-
-提交文件在对象存储中按 **课程 / 作业 / 学号_姓名** 分层组织（对象键形如
-`Web前端开发/React实践/2022001_李明/<uuid>-report.pdf`），不再堆在桶根目录。
-
-* 下载单个提交文件：`GET /submissions/{id}/file?storageId=<对象键>`
-  （`storageId` 含 `/`，作为路径段会被路由切断，故经查询参数传递）。学生仅能
-  下载自己的提交文件；教师/管理员可下载任意文件。
-* 按作业一键导出：`GET /assignments/{id}/submissions/export`
-* 按课程一键导出：`GET /courses/{id}/submissions/export`
-
-导出返回 ZIP，按作业导出的结构为：
-
-```
-<作业标题>/
-  提交状态表.csv          # 该作业所属班级每名学生的提交状态/时间/迟交/文件/备注
-  <学号_姓名>/
-    <提交文件...>
+```bash
+set -euo pipefail
+repo="$PWD"
+tmp="$(mktemp -d /tmp/file-upload-backend-test.XXXXXX)"
+cp -a backend/app backend/tests backend/pyproject.toml "$tmp"/
+cd "$tmp"
+DATABASE_URL="sqlite+pysqlite:///$tmp/test.db" \
+STORAGE_BACKEND=local \
+STORAGE_DIR="$tmp/storage" \
+UPLOAD_TEMP_DIR="$tmp/upload-tmp" \
+EXPORT_TEMP_DIR="$tmp/export-tmp" \
+EXPORT_JOB_DIR="$tmp/export-tmp/jobs" \
+MAINTENANCE_STATE_DIR="$tmp/maintenance" \
+AUTH_SECRET_KEY="test-only-secret-key-0123456789abcdef" \
+APP_ENV=test \
+SMTP_HOST=127.0.0.1 \
+SMTP_PORT=1 \
+SMTP_TLS=none \
+HYPOTHESIS_PROFILE=fast \
+"$repo/backend/.venv/bin/python" -m pytest -q
 ```
 
-提交状态表为带 BOM 的 UTF-8 CSV，Excel 可直接打开。前端在「作业管理」表格每行
-及提交记录弹窗中提供「下载全部提交」按钮；学生在「我的作业」中可下载自己已提交
-的最新文件。
-
-> 注意：`tests/` 下的既有 pytest 套件针对的是旧版后端设计（旧服务类、首字母大写
-> 的角色、单文件提交），在本次为对接前端的改造后已不再适用，需重写或移除。
+专项测试覆盖共享认证双实例/并发消费、断点上传恢复与权限、异步导出领取/取消/重试、附件维护回收/备份恢复、PostgreSQL 迁移 SQL 路径，以及请求 ID/telemetry 日志不含查询串、令牌和账号。自动测试使用临时 SQLite、本地临时存储和邮件/存储替身；真实 PostgreSQL、MinIO、SMTP、Nginx、共享卷和容量仍需部署环境验收。

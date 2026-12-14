@@ -20,7 +20,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
@@ -43,6 +43,9 @@ class User(Base):
     """
 
     __tablename__ = "users"
+    __table_args__ = (
+        Index("ix_users_class_role", "class_id", "role"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     # role ∈ {admin, teacher, student}（小写，与前端一致）。
@@ -83,6 +86,9 @@ class Class(Base):
     """班级：学校 / 年级 / 专业，记录创建教师，可选班级 LOGO。"""
 
     __tablename__ = "classes"
+    __table_args__ = (
+        Index("ix_classes_teacher_id", "teacher_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     school: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -110,6 +116,9 @@ class Course(Base):
     """课程：学期 + 课程名称，关联班级与创建教师。"""
 
     __tablename__ = "courses"
+    __table_args__ = (
+        Index("ix_courses_teacher_class", "teacher_id", "class_id"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     semester: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -132,6 +141,9 @@ class Assignment(Base):
     """作业：标题 / 说明 / 关联课程 / 提交约束（扩展名、大小、截止时间）。"""
 
     __tablename__ = "assignments"
+    __table_args__ = (
+        Index("ix_assignments_course_deadline", "course_id", "deadline"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     title: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -160,6 +172,7 @@ class Submission(Base):
     __table_args__ = (
         # 同一学生对同一作业仅保留一条记录（重新提交覆盖）。
         UniqueConstraint("student_id", "assignment_id", name="uq_submissions_student_assignment"),
+        Index("ix_submissions_assignment_student", "assignment_id", "student_id"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -183,3 +196,8 @@ class Submission(Base):
             f"<Submission id={self.id!r} student_id={self.student_id!r} "
             f"assignment_id={self.assignment_id!r}>"
         )
+
+
+# Register extension tables in ``Base.metadata``.  They remain optional for
+# pre-migration databases because the core ORM models never join to them.
+from app.db_constraints import StaffAccountKey, StudentSchoolKey  # noqa: E402,F401

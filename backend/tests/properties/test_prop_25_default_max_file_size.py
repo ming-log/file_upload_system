@@ -1,33 +1,43 @@
-# Feature: homework-upload-system, Property 25: 最大文件大小默认值
-"""Property 25：最大文件大小默认值（design.md「Correctness Properties」）。
-
-纯函数 :func:`app.core.validators.normalize_max_file_size` 的归一化语义
-（需求 8.10）：
-
-* 未指定（``None``）时返回默认值 :data:`DEFAULT_FILE_SIZE_MB`（5MB）；
-* 指定了合法取值（``1..100`` 间的整数值）时按原值返回为 ``int``。
-
-**Validates: Requirements 8.10**
-"""
+"""Property 25：作业最大文件大小缺省值由当前 API 模型给出。"""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
+from hypothesis import given, settings, strategies as st
 
-from app.core.validators import DEFAULT_FILE_SIZE_MB, normalize_max_file_size
+from app.api.deps import CurrentUser
+from app.api.routes.assignments import AssignmentPayload, create_assignment
+from tests.support import fresh_repository
 
-
-def test_normalize_none_returns_default() -> None:
-    """未指定（None）时归一化为默认值 5MB（DEFAULT_FILE_SIZE_MB）。"""
-    assert normalize_max_file_size(None) == DEFAULT_FILE_SIZE_MB
-    assert DEFAULT_FILE_SIZE_MB == 5
+_NOW = datetime(2024, 1, 1, 12)
 
 
 @pytest.mark.property
 @settings(max_examples=100)
-@given(value=st.integers(min_value=1, max_value=100))
-def test_normalize_provided_value_returns_int_value(value: int) -> None:
-    """指定合法取值时按原值返回为 int：normalize_max_file_size(v) == int(v)。"""
-    assert normalize_max_file_size(value) == int(value)
+@given(
+    title=st.text(
+        alphabet=st.characters(min_codepoint=33, max_codepoint=126),
+        min_size=1,
+        max_size=50,
+    )
+)
+def test_default_max_file_size_is_20mb(title: str) -> None:
+    with fresh_repository() as repo:
+        with repo.transaction():
+            teacher = repo.create_user(role="teacher", account="teacher")
+            clazz = repo.create_class(school="S", grade="G", major="M", teacher_id=teacher.id)
+            course = repo.create_course(
+                semester="2026秋", name="课程", class_id=clazz.id, teacher_id=teacher.id
+            )
+        admin = CurrentUser(role="admin", account="admin", user_id="admin-id")
+        body = AssignmentPayload(
+            title=title,
+            courseId=course.id,
+            allowedFileTypes=[".pdf"],
+            deadline=_NOW + timedelta(days=1),
+        )
+        assert body.maxFileSizeMB == 20
+        payload = create_assignment(body, admin, repo, now=_NOW)
+        assert payload["maxFileSizeMB"] == 20

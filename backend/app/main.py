@@ -17,6 +17,7 @@ from app.config import load_app_env
 load_app_env()
 
 from app.api.routes import ALL_ROUTERS
+from app.telemetry import install_telemetry
 
 API_TITLE = "作业文件上传系统 API"
 API_DESCRIPTION = "前后端分离的作业文件上传系统后端服务（FastAPI）。"
@@ -41,6 +42,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID"],
     )
 
     @app.get("/health", tags=["infra"], summary="健康检查")
@@ -49,6 +51,10 @@ def create_app() -> FastAPI:
 
     for router in ALL_ROUTERS:
         app.include_router(router)
+
+    # 请求 ID、耗时、API 错误、事件循环延迟与进程资源均只在内存中聚合；
+    # 不写入业务库，不记录查询串、请求正文、姓名、账号、密码或凭据。
+    install_telemetry(app)
 
     return app
 

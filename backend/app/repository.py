@@ -20,10 +20,19 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.clock import now_cn_naive
+from app.db_constraints import (
+    StaffAccountKey,
+    StudentSchoolKey,
+    identity_tables_available,
+    normalize_account,
+    normalize_school_key,
+    raise_if_constraint_conflict,
+)
 from app.models import Assignment, Class, Course, Submission, User
 
 __all__ = ["Repository", "new_id"]
@@ -39,6 +48,11 @@ class Repository:
 
     def __init__(self, session: Session) -> None:
         self._session = session
+        # Detect extension tables before the first request transaction starts.
+        # Inspecting an active SQLite StaticPool transaction would share and
+        # roll back the request connection, so this must not be lazy.
+        bind = session.get_bind()
+        self._identity_tables_available = identity_tables_available(bind)
 
     @property
     def session(self) -> Session:
@@ -65,11 +79,99 @@ class Repository:
         self._session.flush()
 
     # ------------------------------------------------------------------ #
+    # Identity-key extension tables                                      #
+    # ------------------------------------------------------------------ #
+
+    def identity_tables_available(self) -> bool:
+        """Return whether the explicit identity-key migration has run.
+
+        Unmigrated databases remain fully usable: application-level checks are
+        still performed, while the atomic database guard becomes available as
+        soon as the operator runs the explicit migration.
+        """
+
+        return bool(self._identity_tables_available)
+
+    def _sync_identity_key(
+        self, user: User, *, school: Optional[str] = None, flush: bool = True
+    ) -> None:
+        """Create/update/remove the user's extension key in the current session.
+
+        The caller controls the transaction boundary.  ``IntegrityError`` from
+        the extension tables is translated to a stable business conflict so API
+        routes can return 409 rather than leaking database details.
+        """
+
+        if not self.identity_tables_available():
+            return
+
+        staff_key = self._session.get(StaffAccountKey, user.id)
+        student_key = self._session.get(StudentSchoolKey, user.id)
+
+        if user.role in {"admin", "teacher"}:
+            account = normalize_account(user.account)
+            if staff_key is None:
+                self._session.add(
+                    StaffAccountKey(user_id=user.id, account=account)
+                )
+            elif staff_key.account != account:
+                staff_key.account = account
+            if student_key is not None:
+                self._session.delete(student_key)
+        elif user.role == "student" and user.student_id and user.class_id:
+            if school is None:
+                clazz = self._session.get(Class, user.class_id)
+                school = clazz.school if clazz is not None else None
+            if school is not None:
+                key = normalize_school_key(school)
+                if student_key is None:
+                    self._session.add(
+                        StudentSchoolKey(
+                            user_id=user.id,
+                            school_key=key,
+                            student_id=user.student_id,
+                        )
+                    )
+                else:
+                    student_key.school_key = key
+                    student_key.student_id = user.student_id
+            if staff_key is not None:
+                self._session.delete(staff_key)
+        else:
+            if staff_key is not None:
+                self._session.delete(staff_key)
+            if student_key is not None:
+                self._session.delete(student_key)
+
+        if flush:
+            try:
+                self._session.flush()
+            except IntegrityError as error:
+                raise_if_constraint_conflict(error)
+                raise
+
+    # ------------------------------------------------------------------ #
     # 唯一性 / 存在性                                                     #
     # ------------------------------------------------------------------ #
 
     def account_exists(self, account: str, *, exclude_id: Optional[str] = None) -> bool:
-        stmt = select(User.id).where(User.account == account)
+        """教职工登录账号是否已存在（仅比较 admin / teacher）。"""
+        stmt = select(User.id).where(
+            User.account == account,
+            User.role.in_(("admin", "teacher")),
+        )
+        if exclude_id is not None:
+            stmt = stmt.where(User.id != exclude_id)
+        return self._session.scalar(stmt.limit(1)) is not None
+
+    def account_used_by_student(
+        self, account: str, *, exclude_id: Optional[str] = None
+    ) -> bool:
+        """兼容查询：仅报告文本是否出现在学生命名空间，不用于拒绝写入。"""
+        stmt = select(User.id).where(
+            User.role == "student",
+            or_(User.student_id == account, User.account == account),
+        )
         if exclude_id is not None:
             stmt = stmt.where(User.id != exclude_id)
         return self._session.scalar(stmt.limit(1)) is not None
@@ -79,6 +181,33 @@ class Repository:
         if exclude_id is not None:
             stmt = stmt.where(User.id != exclude_id)
         return self._session.scalar(stmt.limit(1)) is not None
+
+    def email_exists(self, email: str, *, exclude_id: Optional[str] = None) -> bool:
+        normalized = email.strip().lower()
+        if not normalized:
+            return False
+        stmt = select(User.id).where(func.lower(User.email) == normalized)
+        if exclude_id is not None:
+            stmt = stmt.where(User.id != exclude_id)
+        return self._session.scalar(stmt.limit(1)) is not None
+
+    def admin_count(self, *, exclude_id: Optional[str] = None) -> int:
+        stmt = select(func.count(User.id)).where(User.role == "admin")
+        if exclude_id is not None:
+            stmt = stmt.where(User.id != exclude_id)
+        return int(self._session.scalar(stmt) or 0)
+
+    def teacher_is_in_use(self, teacher_id: str) -> bool:
+        """教师是否仍拥有班级或课程；用于删除/角色变更保护。"""
+        has_class = self._session.scalar(
+            select(Class.id).where(Class.teacher_id == teacher_id).limit(1)
+        )
+        if has_class is not None:
+            return True
+        has_course = self._session.scalar(
+            select(Course.id).where(Course.teacher_id == teacher_id).limit(1)
+        )
+        return has_course is not None
 
     def student_id_exists_in_school(
         self, student_id: str, school: str, *, exclude_id: Optional[str] = None
@@ -124,14 +253,28 @@ class Repository:
         return sorted({s for s in rows if s})
 
     def class_exists(self, class_id: str) -> bool:
-        return self._session.scalar(select(Class.id).where(Class.id == class_id).limit(1)) is not None
+        return (
+            self._session.scalar(
+                select(Class.id).where(Class.id == class_id).limit(1)
+            )
+            is not None
+        )
 
     def course_exists(self, course_id: str) -> bool:
-        return self._session.scalar(select(Course.id).where(Course.id == course_id).limit(1)) is not None
+        return (
+            self._session.scalar(
+                select(Course.id).where(Course.id == course_id).limit(1)
+            )
+            is not None
+        )
 
     def assignment_exists(self, assignment_id: str) -> bool:
         return (
-            self._session.scalar(select(Assignment.id).where(Assignment.id == assignment_id).limit(1))
+            self._session.scalar(
+                select(Assignment.id)
+                .where(Assignment.id == assignment_id)
+                .limit(1)
+            )
             is not None
         )
 
@@ -142,8 +285,13 @@ class Repository:
     def get_user(self, user_id: str) -> Optional[User]:
         return self._session.get(User, user_id)
 
-    def get_user_by_account(self, account: str) -> Optional[User]:
-        return self._session.scalar(select(User).where(User.account == account).limit(1))
+    def get_user_by_account(
+        self, account: str, *, roles: Optional[Sequence[str]] = None
+    ) -> Optional[User]:
+        stmt = select(User).where(User.account == account)
+        if roles is not None:
+            stmt = stmt.where(User.role.in_(list(roles)))
+        return self._session.scalar(stmt.limit(1))
 
     def get_class(self, class_id: str) -> Optional[Class]:
         return self._session.get(Class, class_id)
@@ -173,25 +321,104 @@ class Repository:
         stmt = select(User)
         if roles is not None:
             stmt = stmt.where(User.role.in_(list(roles)))
-        return list(self._session.scalars(stmt).all())
+        return list(self._session.scalars(stmt.order_by(User.created_at, User.id)).all())
 
-    def list_students(self, *, class_id: Optional[str] = None) -> list[User]:
+    def list_students(
+        self,
+        *,
+        class_id: Optional[str] = None,
+        teacher_id: Optional[str] = None,
+        student_id: Optional[str] = None,
+    ) -> list[User]:
         stmt = select(User).where(User.role == "student")
         if class_id is not None:
             stmt = stmt.where(User.class_id == class_id)
-        return list(self._session.scalars(stmt).all())
+        if teacher_id is not None:
+            stmt = stmt.join(Class, User.class_id == Class.id).where(
+                Class.teacher_id == teacher_id
+            )
+        if student_id is not None:
+            stmt = stmt.where(User.id == student_id)
+        return list(self._session.scalars(stmt.order_by(User.created_at, User.id)).all())
 
-    def list_classes(self) -> list[Class]:
-        return list(self._session.scalars(select(Class)).all())
+    def list_classes(self, *, teacher_id: Optional[str] = None) -> list[Class]:
+        stmt = select(Class)
+        if teacher_id is not None:
+            stmt = stmt.where(Class.teacher_id == teacher_id)
+        return list(self._session.scalars(stmt.order_by(Class.created_at, Class.id)).all())
 
-    def list_courses(self) -> list[Course]:
-        return list(self._session.scalars(select(Course)).all())
+    def list_courses(
+        self,
+        *,
+        teacher_id: Optional[str] = None,
+        class_id: Optional[str] = None,
+    ) -> list[Course]:
+        stmt = select(Course)
+        if teacher_id is not None:
+            stmt = stmt.join(Class, Course.class_id == Class.id).where(
+                Course.teacher_id == teacher_id,
+                Class.teacher_id == teacher_id,
+            )
+        if class_id is not None:
+            stmt = stmt.where(Course.class_id == class_id)
+        return list(self._session.scalars(stmt.order_by(Course.created_at, Course.id)).all())
 
-    def list_assignments(self) -> list[Assignment]:
-        return list(self._session.scalars(select(Assignment)).all())
+    def list_assignments(
+        self,
+        *,
+        course_id: Optional[str] = None,
+        class_id: Optional[str] = None,
+        teacher_id: Optional[str] = None,
+    ) -> list[Assignment]:
+        stmt = select(Assignment)
+        if course_id is not None:
+            stmt = stmt.where(Assignment.course_id == course_id)
+        if class_id is not None or teacher_id is not None:
+            stmt = stmt.join(Course, Assignment.course_id == Course.id)
+        if class_id is not None:
+            stmt = stmt.where(Course.class_id == class_id)
+        if teacher_id is not None:
+            stmt = stmt.join(Class, Course.class_id == Class.id).where(
+                Course.teacher_id == teacher_id,
+                Class.teacher_id == teacher_id,
+            )
+        return list(
+            self._session.scalars(
+                stmt.order_by(Assignment.created_at, Assignment.id)
+            ).all()
+        )
 
-    def list_submissions(self) -> list[Submission]:
-        return list(self._session.scalars(select(Submission)).all())
+    def list_submissions(
+        self,
+        *,
+        student_id: Optional[str] = None,
+        assignment_id: Optional[str] = None,
+        course_id: Optional[str] = None,
+        teacher_id: Optional[str] = None,
+    ) -> list[Submission]:
+        stmt = select(Submission)
+        if student_id is not None:
+            stmt = stmt.where(Submission.student_id == student_id)
+        if assignment_id is not None:
+            stmt = stmt.where(Submission.assignment_id == assignment_id)
+        if course_id is not None or teacher_id is not None:
+            stmt = stmt.join(Assignment, Submission.assignment_id == Assignment.id)
+        if course_id is not None:
+            stmt = stmt.where(Assignment.course_id == course_id)
+        if teacher_id is not None:
+            stmt = (
+                stmt.join(Course, Assignment.course_id == Course.id)
+                .join(Class, Course.class_id == Class.id)
+                .where(
+                    Course.teacher_id == teacher_id,
+                    Class.teacher_id == teacher_id,
+                )
+            )
+        return list(
+            self._session.scalars(
+                stmt.order_by(Submission.submitted_at, Submission.id)
+            ).all()
+        )
 
     # ------------------------------------------------------------------ #
     # 创建                                                                #
@@ -223,7 +450,98 @@ class Repository:
         )
         self._session.add(user)
         self._session.flush()
+        self._sync_identity_key(user)
         return user
+
+    def update_staff_user(
+        self,
+        user_id: str,
+        *,
+        role: str,
+        account: str,
+        name: Optional[str],
+        email: Optional[str],
+        password: Optional[str],
+    ) -> Optional[User]:
+        """Update a staff account and its uniqueness key atomically."""
+
+        user = self.get_user(user_id)
+        if user is None:
+            return None
+        user.role = role
+        user.account = normalize_account(account)
+        user.name = name
+        user.email = email
+        if password is not None:
+            user.password = password
+        self._sync_identity_key(user, flush=False)
+        try:
+            self._session.flush()
+        except IntegrityError as error:
+            raise_if_constraint_conflict(error)
+            raise
+        return user
+
+    def update_student(
+        self,
+        student_id: str,
+        *,
+        new_student_id: str,
+        name: str,
+        email: Optional[str],
+        password: Optional[str],
+        class_id: Optional[str] = None,
+        email_verified: Optional[bool] = None,
+    ) -> Optional[User]:
+        """Update a student, optionally transferring class/school atomically."""
+
+        user = self.get_user(student_id)
+        if user is None:
+            return None
+        if class_id is not None:
+            user.class_id = class_id
+        user.student_id = new_student_id
+        user.account = new_student_id
+        user.name = name
+        user.email = email
+        if email_verified is not None:
+            user.email_verified = email_verified
+        if password is not None:
+            user.password = password
+        self._sync_identity_key(user, flush=False)
+        try:
+            self._session.flush()
+        except IntegrityError as error:
+            raise_if_constraint_conflict(error)
+            raise
+        return user
+
+    def update_class_details(
+        self,
+        class_id: str,
+        *,
+        school: str,
+        grade: str,
+        major: str,
+        logo: Optional[str],
+    ) -> Optional[Class]:
+        """Update a class and refresh all student school keys atomically."""
+
+        clazz = self.get_class(class_id)
+        if clazz is None:
+            return None
+        clazz.school = school
+        clazz.grade = grade
+        clazz.major = major
+        clazz.logo = logo
+        for student in self.list_students(class_id=class_id):
+            self._sync_identity_key(student, school=school, flush=False)
+        try:
+            self._session.flush()
+        except IntegrityError as error:
+            raise_if_constraint_conflict(error)
+            raise
+        return clazz
 
     def create_class(
         self,
@@ -370,9 +688,8 @@ class Repository:
         if clazz is None:
             return
         # 课程 -> 作业 -> 提交。
-        for course in self.list_courses():
-            if course.class_id == class_id:
-                self.delete_course(course.id)
+        for course in self.list_courses(class_id=class_id):
+            self.delete_course(course.id)
         # 学生及其提交。
         for student in self.list_students(class_id=class_id):
             self.delete_student(student.id)
@@ -384,9 +701,8 @@ class Repository:
         course = self._session.get(Course, course_id)
         if course is None:
             return
-        for assignment in self.list_assignments():
-            if assignment.course_id == course_id:
-                self.delete_assignment(assignment.id)
+        for assignment in self.list_assignments(course_id=course_id):
+            self.delete_assignment(assignment.id)
         self._session.delete(course)
         self._session.flush()
 

@@ -38,14 +38,13 @@ def fmt_dt(value: Optional[datetime]) -> Optional[str]:
 
 
 def serialize_user(user: User) -> dict[str, Any]:
-    """序列化 admin / teacher 用户（含明文密码，供前端编辑回显）。"""
+    """序列化 admin / teacher 用户。响应永不包含密码或密码哈希。"""
     return {
         "id": user.id,
         "role": user.role,
         "account": user.account,
         "name": user.name or "",
         "email": user.email or "",
-        "password": user.password or "",
         "emailVerified": bool(user.email_verified),
         "createdAt": fmt_dt(user.created_at),
     }
@@ -58,7 +57,6 @@ def serialize_student(user: User) -> dict[str, Any]:
         "studentId": user.student_id or "",
         "name": user.name or "",
         "email": user.email or "",
-        "password": user.password or "",
         "emailVerified": bool(user.email_verified),
         "classId": user.class_id or "",
     }

@@ -3,15 +3,59 @@ services:
     image: homework-upload-system-backend:local
     restart: unless-stopped
     environment:
+      # 固定为 production，启用后端对缺失/弱 AUTH_SECRET_KEY 的启动失败保护。
+      APP_ENV: production
       DATABASE_URL: ${DATABASE_URL:-sqlite+pysqlite:////data/homework.db}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-5}
+      DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+      DATABASE_POOL_RECYCLE_SECONDS: ${DATABASE_POOL_RECYCLE_SECONDS:-1800}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       STORAGE_DIR: ${STORAGE_DIR:-/data/uploaded_files}
       CORS_ORIGINS: ${CORS_ORIGINS:?set CORS_ORIGINS in .env.prod}
       AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?set AUTH_SECRET_KEY in .env.prod}
+      AUTH_LEGACY_JWT_COMPAT: ${AUTH_LEGACY_JWT_COMPAT:-false}
+      TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-true}
+      TELEMETRY_LOG_REQUESTS: ${TELEMETRY_LOG_REQUESTS:-true}
+      TELEMETRY_EXPOSE_ENDPOINT: ${TELEMETRY_EXPOSE_ENDPOINT:-true}
+      TELEMETRY_LOOP_INTERVAL_SECONDS: ${TELEMETRY_LOOP_INTERVAL_SECONDS:-0.5}
+      TELEMETRY_RESOURCE_CACHE_SECONDS: ${TELEMETRY_RESOURCE_CACHE_SECONDS:-5}
       ADMIN_ACCOUNT: ${ADMIN_ACCOUNT:?set ADMIN_ACCOUNT in .env.prod}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env.prod}
       ADMIN_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL in .env.prod}
       ADMIN_NAME: ${ADMIN_NAME:-系统管理员}
+
+      # 上传、断点续传与存储；Nginx 请求边界须与 SUBMISSION_MAX_REQUEST_MB 对齐。
+      SUBMISSION_MAX_FILES: ${SUBMISSION_MAX_FILES:-10}
+      SUBMISSION_MAX_TOTAL_MB: ${SUBMISSION_MAX_TOTAL_MB:-550}
+      SUBMISSION_MAX_REQUEST_MB: ${SUBMISSION_MAX_REQUEST_MB:-600}
+      SUBMISSION_CHUNK_SIZE_MB: ${SUBMISSION_CHUNK_SIZE_MB:-1}
+      SUBMISSION_COMMENT_MAX_CHARS: ${SUBMISSION_COMMENT_MAX_CHARS:-5000}
+      SUBMISSION_RESUME_CHUNK_MB: ${SUBMISSION_RESUME_CHUNK_MB:-4}
+      SUBMISSION_RESUME_MAX_CHUNKS: ${SUBMISSION_RESUME_MAX_CHUNKS:-10000}
+      SUBMISSION_RESUME_TTL_SECONDS: ${SUBMISSION_RESUME_TTL_SECONDS:-86400}
+      STORAGE_TIMEOUT_SECONDS: ${STORAGE_TIMEOUT_SECONDS:-30}
+      STORAGE_IO_CONCURRENCY: ${STORAGE_IO_CONCURRENCY:-4}
+
+      # 同步临时文件、异步导出成品和维护状态均放在持久化 /data 下。
+      TMPDIR: ${TMPDIR:-/data/tmp}
+      UPLOAD_TEMP_DIR: ${UPLOAD_TEMP_DIR:-/data/tmp/upload}
+      EXPORT_TEMP_DIR: ${EXPORT_TEMP_DIR:-/data/tmp/export}
+      EXPORT_JOB_DIR: ${EXPORT_JOB_DIR:-/data/tmp/export/jobs}
+      EXPORT_MAX_MB: ${EXPORT_MAX_MB:-1024}
+      EXPORT_TIMEOUT_SECONDS: ${EXPORT_TIMEOUT_SECONDS:-1800}
+      EXPORT_CHUNK_SIZE_MB: ${EXPORT_CHUNK_SIZE_MB:-1}
+      EXPORT_JOB_RETENTION_HOURS: ${EXPORT_JOB_RETENTION_HOURS:-72}
+      EXPORT_JOB_LEASE_SECONDS: ${EXPORT_JOB_LEASE_SECONDS:-}
+      EXPORT_JOB_MAX_ATTEMPTS: ${EXPORT_JOB_MAX_ATTEMPTS:-3}
+      EXPORT_JOB_DOWNLOAD_TOKEN_SECONDS: ${EXPORT_JOB_DOWNLOAD_TOKEN_SECONDS:-120}
+      EXPORT_JOB_DISK_RESERVE_MB: ${EXPORT_JOB_DISK_RESERVE_MB:-256}
+      EXPORT_JOB_INLINE_WORKER: ${EXPORT_JOB_INLINE_WORKER:-true}
+      EXPORT_JOB_INLINE_CONCURRENCY: ${EXPORT_JOB_INLINE_CONCURRENCY:-1}
+      MAINTENANCE_STATE_DIR: ${MAINTENANCE_STATE_DIR:-/data/tmp/maintenance}
+      MAINTENANCE_ORPHAN_RETENTION_SECONDS: ${MAINTENANCE_ORPHAN_RETENTION_SECONDS:-86400}
+      MAINTENANCE_TASK_MAX_ATTEMPTS: ${MAINTENANCE_TASK_MAX_ATTEMPTS:-8}
+      MAINTENANCE_TASK_LEASE_SECONDS: ${MAINTENANCE_TASK_LEASE_SECONDS:-300}
+
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-465}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
@@ -20,19 +64,25 @@ services:
       SMTP_TLS: ${SMTP_TLS:-auto}
       SMTP_ALLOW_INVALID_CERTS: ${SMTP_ALLOW_INVALID_CERTS:-false}
       SMTP_PROXY: ${SMTP_PROXY:-}
+
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-}
       MINIO_REGION: ${MINIO_REGION:-}
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
       MINIO_BUCKET: ${MINIO_BUCKET:-}
       MINIO_SECURE: ${MINIO_SECURE:-false}
-    command: >
-      sh -c "python -m app.create_admin
-      --account \"$$ADMIN_ACCOUNT\"
-      --email \"$$ADMIN_EMAIL\"
-      --name \"$$ADMIN_NAME\"
-      --password \"$$ADMIN_PASSWORD\"
-      && python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+      MINIO_NETWORK_TIMEOUT_SECONDS: ${MINIO_NETWORK_TIMEOUT_SECONDS:-30}
+    command:
+      - /bin/sh
+      - -c
+      - |
+          set -eu
+          python -m app.create_admin \
+            --account "$$ADMIN_ACCOUNT" \
+            --email "$$ADMIN_EMAIL" \
+            --name "$$ADMIN_NAME"
+          unset ADMIN_PASSWORD
+          exec python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log --log-config /app/uvicorn-logging.json
     volumes:
       - ./data/backend:/data
     expose:
@@ -42,7 +92,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 15s
 
   frontend:
     image: homework-upload-system-frontend:local

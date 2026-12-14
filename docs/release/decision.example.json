@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "recordType": "release-decision-template",
+  "status": "pending",
+  "candidate": {
+    "reference": "<填写 docs/release/candidate.md 中的受控候选编号>",
+    "mode": "<single|multi>",
+    "backendArtifactDigest": "<填写受控制品记录的 SHA-256>",
+    "frontendArtifactDigest": "<填写受控制品记录的 SHA-256>"
+  },
+  "window": {
+    "start": "2026-12-14T01:00:00+08:00",
+    "end": "2026-12-14T01:20:00+08:00",
+    "interval": "[start, end)",
+    "endExclusive": true,
+    "minimumSeconds": 900,
+    "environment": "<填写受控入口/环境名称，不写账号或连接串>",
+    "cohort": "<填写受控授权名单编号>",
+    "configuredSeconds": 1200
+  },
+  "preflight": {
+    "reference": "<填写 docs/release/preflight.md 报告编号>",
+    "mode": "<single|multi>",
+    "result": "pending",
+    "completedAt": null
+  },
+  "drills": {
+    "acceptance": {
+      "reference": "<填写脱敏证据编号>",
+      "result": "pending"
+    },
+    "proxy": {
+      "reference": "<填写脱敏证据编号>",
+      "result": "pending"
+    },
+    "disasterRecovery": {
+      "reference": "<填写脱敏证据编号>",
+      "result": "pending"
+    }
+  },
+  "controlledEntry": {
+    "mechanism": "<external-gateway|identity-group-plus-vpn|maintenance-full-switch>",
+    "allowlistReference": "<填写受控名单编号>",
+    "defaultDenyVerified": "pending",
+    "candidateTargetVerified": "pending",
+    "clientHeaderAuthorizationUsed": false
+  },
+  "dataProtection": {
+    "writeQuiesceCompleted": "pending",
+    "databaseAndAttachmentSamePointBackupReference": "<填写受控备份编号>",
+    "backupRestoreVerified": "pending",
+    "migrationReference": "<填写受控迁移记录编号，无迁移时写 not-applicable>",
+    "newWritesPreservedOnRollback": "pending",
+    "sessionCompatibilityVerified": "pending"
+  },
+  "manualAcceptance": {
+    "admin": {
+      "status": "pending",
+      "evidenceRef": "<填写受控证据编号，不写姓名、账号或令牌>"
+    },
+    "teacher": {
+      "status": "pending",
+      "evidenceRef": "<填写受控证据编号，不写姓名、账号或令牌>"
+    },
+    "student": {
+      "status": "pending",
+      "evidenceRef": "<填写受控证据编号，不写姓名、账号或令牌>"
+    }
+  },
+  "observation": {
+    "tool": "ops/release/observe.py",
+    "decision": "pending",
+    "evidenceRef": "<填写只含聚合值的受控判定文件编号>",
+    "windowSeconds": null,
+    "requestCount": null,
+    "errorRate": null,
+    "listP95Ms": null,
+    "sampleComplete": false,
+    "evaluatedAt": null
+  },
+  "approvals": {
+    "releaseOwner": {
+      "status": "pending",
+      "evidenceRef": "<填写受控审批编号>"
+    },
+    "securityAccess": {
+      "status": "pending",
+      "evidenceRef": "<填写受控审批编号>"
+    },
+    "databaseStorage": {
+      "status": "pending",
+      "evidenceRef": "<填写受控审批编号>"
+    }
+  },
+  "rollback": {
+    "targetReference": "<填写 candidate.md 中已验证的兼容回滚目标>",
+    "compatibilityVerified": "pending",
+    "decision": "not-triggered",
+    "evidenceRef": "<填写受控回滚演练/执行记录编号>"
+  },
+  "finalDecision": "pending",
+  "notes": "<仅填写脱敏结论和待人工确认项>"
+}
