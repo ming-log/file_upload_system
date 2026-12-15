@@ -1,6 +1,6 @@
 import { type ReactNode, useCallback, useState } from 'react';
 import {
-  Users, GraduationCap, BookCopy, FileText, ClipboardList,
+  Users, GraduationCap, BookCopy, FileText, ClipboardList, Archive,
   LogOut, Menu, X,
 } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -20,6 +20,7 @@ const adminNav: NavItem[] = [
   { label: '班级管理', page: 'classes', icon: <GraduationCap className="h-4 w-4" aria-hidden="true" /> },
   { label: '课程管理', page: 'courses', icon: <BookCopy className="h-4 w-4" aria-hidden="true" /> },
   { label: '作业管理', page: 'assignments', icon: <ClipboardList className="h-4 w-4" aria-hidden="true" /> },
+  { label: '归档管理', page: 'archives', icon: <Archive className="h-4 w-4" aria-hidden="true" /> },
 ];
 
 const teacherNav: NavItem[] = [

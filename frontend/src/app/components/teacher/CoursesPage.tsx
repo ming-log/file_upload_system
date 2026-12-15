@@ -1,10 +1,9 @@
 import { useState } from 'react';
-import { AlertCircle, BookCopy, Download, Edit2, Plus, Trash2, X } from 'lucide-react';
+import { AlertCircle, BookCopy, Edit2, Plus, Trash2, X } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useApp } from '../../context';
 import { formatDate } from '../../datetime';
 import type { Course } from '../../types';
-import { ExportJobsDialog } from './ExportJobsDialog';
 
 interface FormData {
   semester: string;
@@ -28,10 +27,11 @@ export function CoursesPage() {
     addCourse, updateCourse, deleteCourse,
   } = useApp();
 
-  const myClasses = currentUser?.role === 'admin'
+  const isAdmin = currentUser?.role === 'admin';
+  const myClasses = isAdmin
     ? classes
     : classes.filter(clazz => clazz.teacherId === currentUser?.id);
-  const myCourses = currentUser?.role === 'admin'
+  const myCourses = isAdmin
     ? courses
     : courses.filter(course => course.teacherId === currentUser?.id);
 
@@ -46,14 +46,14 @@ export function CoursesPage() {
   const [search, setSearch] = useState('');
   const [semesterFilter, setSemesterFilter] = useState('');
   const [classFilter, setClassFilter] = useState('');
-  const [exportScope, setExportScope] = useState<{ id: string; name: string } | null>(null);
 
   const classById = new Map(classes.map(clazz => [clazz.id, clazz]));
   const semesterOptions = Array.from(new Set([...BASE_SEMESTERS, ...myCourses.map(course => course.semester)]));
   const filtered = myCourses.filter(course => {
     const query = search.trim().toLowerCase();
     const clazz = classById.get(course.classId);
-    const searchable = `${course.name} ${course.semester} ${clazz ? `${clazz.grade} ${clazz.major} ${clazz.school}` : ''}`.toLowerCase();
+    const creator = isAdmin ? (course.teacherName || '') : '';
+    const searchable = `${course.name} ${course.semester} ${creator} ${clazz ? `${clazz.grade} ${clazz.major} ${clazz.school}` : ''}`.toLowerCase();
     return (!query || searchable.includes(query))
       && (!semesterFilter || course.semester === semesterFilter)
       && (!classFilter || course.classId === classFilter);
@@ -126,10 +126,6 @@ export function CoursesPage() {
     return clazz ? `${clazz.grade} ${clazz.major}` : '未知班级';
   };
 
-  const openExport = (course: Course) => {
-    setExportScope({ id: course.id, name: `${course.name} · ${course.semester}` });
-  };
-
   return (
     <div className="mx-auto max-w-6xl p-4 sm:p-6">
       <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -168,7 +164,7 @@ export function CoursesPage() {
           <input
             id="course-search"
             type="search"
-            placeholder="搜索课程名称、学期或班级..."
+            placeholder={isAdmin ? '搜索课程名称、学期、班级或创建人...' : '搜索课程名称、学期或班级...'}
             value={search}
             onChange={event => setSearch(event.target.value)}
             className="flat-input"
@@ -210,6 +206,9 @@ export function CoursesPage() {
                 <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">课程名称</th>
                 <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">学期</th>
                 <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">关联班级</th>
+                {isAdmin && (
+                  <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">创建人</th>
+                )}
                 <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">作业数</th>
                 <th className="px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">创建时间</th>
                 <th className="px-4 py-3 text-right text-xs font-medium tracking-wide text-[#8F959E]">操作</th>
@@ -218,7 +217,7 @@ export function CoursesPage() {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-12 text-center">
+                  <td colSpan={isAdmin ? 7 : 6} className="py-12 text-center">
                     <BookCopy className="mx-auto mb-2 h-10 w-10 text-[#C9CDD4]" />
                     <p className="text-sm text-[#646A73]">{search || semesterFilter || classFilter ? '没有匹配的课程' : '还没有创建课程'}</p>
                   </td>
@@ -232,19 +231,13 @@ export function CoursesPage() {
                       <span className="rounded bg-[#F5F6F7] px-2 py-1 text-xs text-[#646A73]">{course.semester}</span>
                     </td>
                     <td className="px-4 py-3 text-sm text-[#646A73]">{getClassName(course.classId)}</td>
+                    {isAdmin && (
+                      <td className="px-4 py-3 text-sm text-[#646A73]">{course.teacherName || '未知'}</td>
+                    )}
                     <td className="px-4 py-3 text-sm text-[#646A73]">{assignmentCount}</td>
                     <td className="px-4 py-3 text-sm text-[#646A73]">{formatDate(course.createdAt)}</td>
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          onClick={() => openExport(course)}
-                          aria-label={`打开课程 ${course.name} 的异步导出任务`}
-                          title={`导出课程 ${course.name}`}
-                          className="flex h-10 w-10 items-center justify-center rounded-md text-[#8F959E] transition-[color,background-color,transform] hover:bg-[#E8F0FF] hover:text-[#3370FF] active:scale-95"
-                        >
-                          <Download className="h-4 w-4" aria-hidden="true" />
-                        </button>
                         <button
                           type="button"
                           onClick={() => openEdit(course)}
@@ -289,16 +282,11 @@ export function CoursesPage() {
                   </div>
                   <span className="flex-shrink-0 rounded bg-[#F5F6F7] px-2 py-1 text-xs text-[#646A73]">{course.semester}</span>
                 </div>
-                <p className="mt-2 text-xs text-[#8F959E]">{assignmentCount} 项作业 · 创建于 {formatDate(course.createdAt)}</p>
+                <p className="mt-2 text-xs text-[#8F959E]">
+                  {isAdmin && `创建人：${course.teacherName || '未知'} · `}
+                  {assignmentCount} 项作业 · 创建于 {formatDate(course.createdAt)}
+                </p>
                 <div className="mt-3 flex flex-wrap justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openExport(course)}
-                    aria-label={`打开课程 ${course.name} 的异步导出任务`}
-                    className="flat-btn-secondary gap-1.5 px-3"
-                  >
-                    <Download className="h-4 w-4" aria-hidden="true" />导出
-                  </button>
                   <button
                     type="button"
                     onClick={() => openEdit(course)}
@@ -418,7 +406,7 @@ export function CoursesPage() {
               ) : '目标课程已不存在，请刷新列表。'}
             </Dialog.Description>
             <div className="mb-4 rounded-md border border-[#FFE2C2] bg-[#FFF7ED] px-3 py-2 text-sm text-[#B25E09]">
-              如只是结束课程，建议先导出作业提交回执和附件，再执行删除。当前页面按需加载作业但未加载提交列表，因此不显示未经加载的提交数量。
+              如只是结束课程，建议先导出作业提交回执和附件，再执行删除。当前页面按需加载作业但未加载提交列表，因此不显示未经加载的提交数量。正式作业归档不会随课程删除级联清除，需由管理员在“归档管理”中单独确认彻底删除。
             </div>
             {deleteError && <div role="alert" className="flat-notice-enter mb-4 rounded-md border border-[#F8C4C2] bg-[#FFF2F1] px-3 py-2 text-sm text-[#C92A2A]">{deleteError}</div>}
             <div className="flex gap-3">
@@ -435,14 +423,6 @@ export function CoursesPage() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-
-      <ExportJobsDialog
-        open={!!exportScope}
-        onOpenChange={open => { if (!open) setExportScope(null); }}
-        scopeType="course"
-        scopeId={exportScope?.id || ''}
-        scopeName={exportScope?.name || ''}
-      />
     </div>
   );
 }

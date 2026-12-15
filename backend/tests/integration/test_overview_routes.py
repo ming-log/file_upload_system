@@ -433,3 +433,53 @@ def test_new_overview_routes_enforce_roles_activation_and_owner_scope(environmen
     assert client.get(
         f"/assignments/{ids['target']}/roster", headers=auth(admin)
     ).status_code == 200
+
+
+def test_admin_lists_include_creator_names_and_order_by_created_at_desc(
+    environment: dict[str, Any],
+) -> None:
+    from app.models import Assignment, Class, Course
+
+    client: TestClient = environment["client"]
+    factory = environment["factory"]
+    with factory() as session:
+        repo = Repository(session)
+        admin = login_staff(repo, "admin")
+        # 明确拉开创建时间，验证按 created_at 降序排列。
+        base = datetime(2026, 12, 1, 8, 0, 0)
+        for idx, clazz in enumerate(
+            session.query(Class).order_by(Class.id).all(), start=1
+        ):
+            clazz.created_at = base + timedelta(hours=idx)
+        for idx, course in enumerate(
+            session.query(Course).order_by(Course.id).all(), start=1
+        ):
+            course.created_at = base + timedelta(hours=idx)
+        for idx, assignment in enumerate(
+            session.query(Assignment).order_by(Assignment.id).all(), start=1
+        ):
+            assignment.created_at = base + timedelta(hours=idx)
+        session.commit()
+
+    classes_body = client.get("/classes/summary", headers=auth(admin)).json()["classes"]
+    assert len(classes_body) >= 2
+    assert all(item.get("teacherName") for item in classes_body)
+    assert [item["createdAt"] for item in classes_body] == sorted(
+        (item["createdAt"] for item in classes_body), reverse=True
+    )
+
+    courses_body = client.get("/courses", headers=auth(admin)).json()
+    assert len(courses_body) >= 2
+    assert all(item.get("teacherName") for item in courses_body)
+    assert [item["createdAt"] for item in courses_body] == sorted(
+        (item["createdAt"] for item in courses_body), reverse=True
+    )
+
+    assignments_body = client.get(
+        "/assignments/summary", headers=auth(admin)
+    ).json()["assignments"]
+    assert len(assignments_body) >= 3
+    assert all(item.get("teacherName") for item in assignments_body)
+    assert [item["createdAt"] for item in assignments_body] == sorted(
+        (item["createdAt"] for item in assignments_body), reverse=True
+    )

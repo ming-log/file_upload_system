@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
+from app.api.routes.archives import router as archives_router
 from app.api.routes.assignments import router as assignments_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.classes import router as classes_router
@@ -40,6 +41,7 @@ ALL_ROUTERS: list[APIRouter] = [
     classes_router,
     courses_router,
     assignments_router,
+    archives_router,
     submissions_router,
     export_jobs_router,
 ]

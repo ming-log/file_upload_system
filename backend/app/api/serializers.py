@@ -62,8 +62,10 @@ def serialize_student(user: User) -> dict[str, Any]:
     }
 
 
-def serialize_class(clazz: Class) -> dict[str, Any]:
-    return {
+def serialize_class(
+    clazz: Class, *, teacher_name: Optional[str] = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "id": clazz.id,
         "school": clazz.school,
         "grade": clazz.grade,
@@ -72,10 +74,15 @@ def serialize_class(clazz: Class) -> dict[str, Any]:
         "teacherId": clazz.teacher_id,
         "createdAt": fmt_dt(clazz.created_at),
     }
+    if teacher_name is not None:
+        payload["teacherName"] = teacher_name
+    return payload
 
 
-def serialize_course(course: Course) -> dict[str, Any]:
-    return {
+def serialize_course(
+    course: Course, *, teacher_name: Optional[str] = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "id": course.id,
         "semester": course.semester,
         "name": course.name,
@@ -83,10 +90,15 @@ def serialize_course(course: Course) -> dict[str, Any]:
         "teacherId": course.teacher_id,
         "createdAt": fmt_dt(course.created_at),
     }
+    if teacher_name is not None:
+        payload["teacherName"] = teacher_name
+    return payload
 
 
-def serialize_assignment(assignment: Assignment) -> dict[str, Any]:
-    return {
+def serialize_assignment(
+    assignment: Assignment, *, teacher_name: Optional[str] = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "id": assignment.id,
         "title": assignment.title,
         "content": assignment.content,
@@ -96,6 +108,9 @@ def serialize_assignment(assignment: Assignment) -> dict[str, Any]:
         "deadline": fmt_dt(assignment.deadline),
         "createdAt": fmt_dt(assignment.created_at),
     }
+    if teacher_name is not None:
+        payload["teacherName"] = teacher_name
+    return payload
 
 
 def serialize_submission(submission: Submission) -> dict[str, Any]:

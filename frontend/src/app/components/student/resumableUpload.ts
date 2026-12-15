@@ -17,6 +17,21 @@ import {
   type ResumableUploadSession,
 } from '../../api';
 import type { Submission } from '../../types';
+import {
+  advanceUploadProgress,
+  phaseUploadProgress,
+  preparingUploadProgress,
+  uploadingUploadProgress,
+  type TransferSample,
+  type UploadProgress,
+} from './uploadProgress';
+
+export const RESUMABLE_AUTO_THRESHOLD_BYTES = 8 * 1024 * 1024;
+
+/** 已有续传记录始终继续；新一批文件严格超过 8 MiB 才自动分片。 */
+export function shouldUseResumableUpload(totalBytes: number, resuming = false): boolean {
+  return resuming || (Number.isFinite(totalBytes) && totalBytes > RESUMABLE_AUTO_THRESHOLD_BYTES);
+}
 
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
@@ -358,7 +373,7 @@ export interface RunResumableUploadOptions {
   comment: string;
   state?: PersistedResumeState | null;
   signal?: AbortSignal;
-  onProgress?: (uploadedBytes: number, totalBytes: number, phase: string) => void;
+  onProgress?: (progress: UploadProgress) => void;
   onState?: (state: PersistedResumeState) => void;
   api?: ResumableTransferApi;
   storage?: StorageLike | null;
@@ -379,9 +394,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(abortError());
       return;
     }
-    const timer = window.setTimeout(resolve, ms);
+    const timer = globalThis.setTimeout(resolve, ms);
     signal?.addEventListener('abort', () => {
-      window.clearTimeout(timer);
+      globalThis.clearTimeout(timer);
       reject(abortError());
     }, { once: true });
   });
@@ -437,15 +452,22 @@ export async function runResumableUpload(
   const signal = options.signal;
   if (signal?.aborted) throw abortError();
 
+  let progress: UploadProgress | null = null;
+  const emitProgress = (next: UploadProgress) => {
+    progress = advanceUploadProgress(progress, next);
+    options.onProgress?.(progress);
+  };
+
   let state = options.state || null;
+  const resuming = !!state;
   let prepared: PreparedResumableFile[];
   if (state) {
     prepared = await verifyReselectedFiles(state, options.files, (hashed, total) => {
-      options.onProgress?.(hashed, total, 'verify');
+      emitProgress(preparingUploadProgress(hashed, total, true));
     });
   } else {
     prepared = await prepareResumableFiles(options.files, (hashed, total) => {
-      options.onProgress?.(hashed, total, 'verify');
+      emitProgress(preparingUploadProgress(hashed, total));
     });
     state = {
       version: 1,
@@ -469,6 +491,7 @@ export async function runResumableUpload(
     state = updateState(state, { comment: options.comment }, options);
   }
 
+  let completionStarted = false;
   try {
     let session: ResumableUploadSession;
     if (state.uploadId) {
@@ -486,6 +509,11 @@ export async function runResumableUpload(
     }
     if (session.status === 'completed' && session.receipt) {
       removeResumeState(options.userId, state.operationId, options.storage);
+      emitProgress(phaseUploadProgress(
+        'succeeded',
+        session.totalBytes,
+        { resuming, resumedFromBytes: session.uploadedBytes },
+      ));
       return { submission: session.receipt, state };
     }
     state = updateState(state, {
@@ -497,8 +525,22 @@ export async function runResumableUpload(
     // 先以服务端已传状态为准；刷新恢复或上次响应丢失都不会重复覆盖已就绪分片。
     session = await api.get(session.uploadId, { signal });
     const total = session.totalBytes || prepared.reduce((sum, item) => sum + item.file.size, 0);
-    let uploaded = session.uploadedBytes || 0;
-    options.onProgress?.(uploaded, total, 'upload');
+    let confirmed = Math.max(0, session.uploadedBytes || 0);
+    let inFlight = 0;
+    const resumedFromBytes = resuming && confirmed > 0 ? confirmed : undefined;
+    const rateSamples: TransferSample[] = [];
+    const reportUpload = (estimateRate = true) => emitProgress(uploadingUploadProgress(
+      confirmed,
+      inFlight,
+      total,
+      {
+        resuming,
+        resumedFromBytes,
+        samples: rateSamples,
+        estimateRate,
+      },
+    ));
+    reportUpload(false);
 
     for (let fileIndex = 0; fileIndex < prepared.length; fileIndex += 1) {
       const local = prepared[fileIndex].file;
@@ -513,6 +555,12 @@ export async function runResumableUpload(
         const end = Math.min(local.size, start + remote.chunkSize);
         const chunk = local.slice(start, end);
         const digest = sha256HexSync(await chunk.arrayBuffer());
+
+        // 重试同一片时从零采样并只把本片已发量计入 inFlight，不能沿用旧高值。
+        inFlight = 0;
+        rateSamples.length = 0;
+        rateSamples.push({ at: Date.now(), sentBytes: confirmed });
+        reportUpload(false);
         let result: ResumableChunkResult;
         result = await api.putChunk(
           session.uploadId,
@@ -520,17 +568,42 @@ export async function runResumableUpload(
           index,
           chunk,
           digest,
-          { signal },
+          {
+            signal,
+            onUploadProgress: (loaded, chunkTotal) => {
+              if (signal?.aborted) return;
+              inFlight = Math.min(chunk.size, chunkTotal, Math.max(0, loaded));
+              const nowMs = Date.now();
+              rateSamples.push({ at: nowMs, sentBytes: confirmed + inFlight });
+              emitProgress(uploadingUploadProgress(confirmed, inFlight, total, {
+                resuming,
+                resumedFromBytes,
+                samples: rateSamples,
+                nowMs,
+              }));
+            },
+          },
         );
-        uploaded = result.uploadedBytes;
-        options.onProgress?.(uploaded, total, 'upload');
+        confirmed = Math.max(confirmed, result.uploadedBytes);
+        inFlight = 0;
+        rateSamples.push({ at: Date.now(), sentBytes: confirmed });
+        emitProgress(uploadingUploadProgress(confirmed, 0, total, {
+          resuming,
+          resumedFromBytes,
+          samples: rateSamples,
+          estimateRate: false,
+        }));
         state = updateState(state, { phase: 'uploading' }, options);
       }
     }
 
+    // 所有分片均已拿到服务端累计确认后才进入校验，95% 是阶段标记。
+    emitProgress(phaseUploadProgress('verifying', total, { resuming, resumedFromBytes }));
     session = await api.verify(session.uploadId, { signal });
-    options.onProgress?.(total, total, 'verify');
     state = updateState(state, { phase: 'committing' }, options);
+    emitProgress(phaseUploadProgress('committing', total, { resuming, resumedFromBytes }));
+
+    completionStarted = true;
     const completed = await api.complete(session.uploadId, options.comment, { signal });
     const submission = await waitForCompletion(
       api,
@@ -539,13 +612,75 @@ export async function runResumableUpload(
       options.comment,
       signal,
     );
+    emitProgress(phaseUploadProgress('succeeded', total, { resuming, resumedFromBytes }));
     removeResumeState(options.userId, state.operationId, options.storage);
     return { submission, state };
   } catch (error) {
     if (state) {
+      if (completionStarted && isUncertainCompletionError(error)) {
+        // complete 可能已到达服务器；保持 committing，提供按 uploadId 查询回执的入口。
+        state = updateState(state, { phase: 'committing' }, options);
+        throw new ApiError(
+          0,
+          '提交结果待确认，服务器可能正在保存本次作业',
+          'COMPLETION_UNCERTAIN',
+          error,
+        );
+      }
       state = updateState(state, { phase: 'paused' }, options);
     }
     throw error;
+  }
+}
+
+function isUncertainCompletionError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  return error.status === 0
+    || error.status >= 500
+    || error.code === 'REQUEST_ABORTED'
+    || error.code === 'NETWORK_ERROR'
+    || error.code === 'INVALID_RESPONSE'
+    || error.code === 'COMPLETION_TIMEOUT';
+}
+
+export async function queryResumableUploadResult(
+  state: PersistedResumeState,
+  options: {
+    api?: ResumableTransferApi;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    pollMs?: number;
+    storage?: StorageLike | null;
+  } = {},
+): Promise<Submission> {
+  if (!state.uploadId) {
+    throw new ApiError(409, '没有可查询的断点上传标识', 'RESUME_UPLOAD_MISSING');
+  }
+  const api = options.api || resumableUploadsApi;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const pollMs = options.pollMs ?? 1_000;
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (options.signal?.aborted) throw abortError();
+    const session = await api.get(state.uploadId, { signal: options.signal });
+    if (session.status === 'completed' && session.receipt) {
+      removeResumeState(state.userId, state.operationId, options.storage);
+      return session.receipt;
+    }
+    if (session.status === 'expired' || session.status === 'cancelled' || session.status === 'stale') {
+      throw new ApiError(409, '断点上传已结束，请重新选择文件提交', 'RESUME_NOT_ACTIVE');
+    }
+    if (session.status !== 'committing') {
+      throw new ApiError(
+        409,
+        '服务器尚未进入保存阶段，请重新点击继续上传',
+        'RESUME_COMPLETION_NOT_STARTED',
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw new ApiError(504, '服务器仍在保存作业，请稍后再次查询提交结果', 'COMPLETION_TIMEOUT');
+    }
+    await sleep(pollMs, options.signal);
   }
 }
 

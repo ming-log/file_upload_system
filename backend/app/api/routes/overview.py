@@ -111,7 +111,7 @@ def class_summary(
     rows = load_class_summaries(repository.session, teacher_id=teacher_id)
     classes = []
     for row in rows:
-        payload = serialize_class(row.clazz)
+        payload = serialize_class(row.clazz, teacher_name=row.teacher_name)
         payload.update(
             {
                 "studentCount": row.student_count,
@@ -172,6 +172,7 @@ def assignment_summary(
             "deadline": fmt_dt(row.deadline),
             "createdAt": fmt_dt(row.created_at),
             "courseName": row.course_name,
+            "teacherName": row.teacher_name,
             "classId": row.class_id,
             "studentCount": row.student_count,
             "submittedCount": row.submitted_count,

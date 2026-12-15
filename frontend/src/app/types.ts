@@ -21,6 +21,7 @@ export interface Class {
   major: string;
   logo?: string;
   teacherId: string;
+  teacherName?: string;
   createdAt: string;
 }
 
@@ -43,6 +44,7 @@ export interface Course {
   name: string;
   classId: string;
   teacherId: string;
+  teacherName?: string;
   createdAt: string;
 }
 
@@ -63,6 +65,7 @@ export interface Assignment {
   createdAt: string;
   /** 聚合列表接口附带；旧资源接口保持不带这些字段。 */
   courseName?: string;
+  teacherName?: string;
   classId?: string;
   studentCount?: number;
   submittedCount?: number;
@@ -91,6 +94,55 @@ export interface ClassSummaryResponse {
 export interface AssignmentSummaryResponse {
   serverNow: string;
   assignments: Assignment[];
+}
+
+export type ArchiveStatus =
+  | 'queued'
+  | 'running'
+  | 'ready'
+  | 'failed'
+  | 'deleting'
+  | 'deleted';
+
+/** 作业正式归档的只读视图；教师权限以服务端判定为准，前端同时执行本地到期防绕过。 */
+export interface AssignmentArchive {
+  id: string;
+  assignmentId: string;
+  courseId: string;
+  assignmentTitle: string;
+  courseName: string;
+  teacherName: string;
+  status: ArchiveStatus;
+  progress: number;
+  archiveSize: number;
+  originalSize: number;
+  fileCount: number;
+  archivedAt: string | null;
+  teacherExpiresAt: string | null;
+  cleanupStatus: string;
+  reminderSentAt: string | null;
+  errorMessage: string | null;
+  canDownload: boolean;
+}
+
+export interface AssignmentArchiveResponse {
+  archive: AssignmentArchive | null;
+}
+
+export interface AdminArchiveListResponse {
+  items: AssignmentArchive[];
+  total: number;
+}
+
+export interface ArchiveEligibleAssignment {
+  assignmentId: string;
+  assignmentTitle: string;
+  courseName: string;
+  deadline: string;
+}
+
+export interface ArchiveEligibleResponse {
+  items: ArchiveEligibleAssignment[];
 }
 
 export interface StudentLearningResponse {
@@ -172,6 +224,7 @@ export type Page =
   | 'class-detail'
   | 'courses'
   | 'assignments'
+  | 'archives'
   | 'my-assignments'
   | 'profile';
 

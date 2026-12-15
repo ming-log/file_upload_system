@@ -69,8 +69,26 @@
 | `MAINTENANCE_ORPHAN_RETENTION_SECONDS` | `86400` | 孤立附件最短保留期 |
 | `MAINTENANCE_TASK_MAX_ATTEMPTS` | `8` | 清理任务最大尝试次数 |
 | `MAINTENANCE_TASK_LEASE_SECONDS` | `300` | 清理任务租约 |
+| `ASSIGNMENT_ARCHIVE_ENABLED` | `false` | 开启截止扫描与打包；首次启用时间会持久化 |
+| `ASSIGNMENT_ARCHIVE_CLEANUP_ENABLED` | `false` | 分离开关；确认回读校验和容量后才允许删原件 |
+| `ASSIGNMENT_ARCHIVE_REMINDER_ENABLED` | `false` | T+144h 教师到期提醒 |
+| `ASSIGNMENT_ARCHIVE_POLL_SECONDS` | `30` | 后台调度轮询 |
+| `ASSIGNMENT_ARCHIVE_LEASE_SECONDS` | `300` | 全局单打包任务租约 |
+| `ASSIGNMENT_ARCHIVE_CLEANUP_LEASE_SECONDS` | `300` | 单归档清理租约 |
+| `ASSIGNMENT_ARCHIVE_REMINDER_LEASE_SECONDS` | `120` | 提醒领取租约 |
+| `ASSIGNMENT_ARCHIVE_DELETION_LEASE_SECONDS` | `300` | 管理员彻底删除租约 |
+| `ASSIGNMENT_ARCHIVE_CLEANUP_BATCH_SIZE` | `50` | 每轮单归档最多清理项 |
+| `ASSIGNMENT_ARCHIVE_REMINDER_MAX_ATTEMPTS` | `3` | 提醒失败上限，随后通知管理员 |
+| `ASSIGNMENT_ARCHIVE_RETRY_BASE_SECONDS` | `300` | 清理/提醒退避基数 |
+| `ARCHIVE_TEMP_DIR` | `/data/tmp/archive`（Compose） | 无流式 writer 时候选 ZIP 临时目录 |
+| `ARCHIVE_MAX_BYTES` | `17179869184` | 单个正式归档大小上限 |
+| `ARCHIVE_CAPACITY_RESERVE_BYTES` | `536870912` | 打包前保留的存储余量 |
+| `ARCHIVE_DOWNLOAD_TOKEN_SECONDS` | `120` | 归档一次性链接有效期 |
+| `ARCHIVE_DOWNLOAD_LEASE_SECONDS` | `86400` | 在途下载最长删除等待租约 |
 
 `export_jobs` 和 `export_job_download_tokens` 在功能首次使用时创建，不进入核心 ORM 元数据。多实例 worker 使用数据库条件更新和 `claim_token` 原子领取；成品路径在所有进程中必须相同。Web 进程的普通导入/启动不会执行业务库迁移，也不会自动清理数据。
+
+作业归档使用核心 ORM 扩展表，必须通过 `python -m app.migrate_database upgrade` 显式迁移。任意归档开关开启后，Web lifespan 会启动进程内调度线程；多实例共享数据库中的首次启用时间、全局单打包租约和逐行领取租约。完整生命周期和安全边界见 [assignment-archive-core.md](../assignment-archive-core.md)。
 
 ### 2.4 日志、telemetry 与告警
 

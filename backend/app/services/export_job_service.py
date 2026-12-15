@@ -810,6 +810,13 @@ class ExportJobStore:
             if job is None or job["owner_id"] != token["owner_id"]:
                 raise ExportJobError("EXPORT_DOWNLOAD_INVALID", "下载凭据无效", status_code=404)
             self._authorize_job(repository, job)
+            if self.archive_bypasses_job(repository, job):
+                self.invalidate_job(str(job["id"]))
+                raise ExportJobError(
+                    "EXPORT_ARCHIVE_SUPERSEDED",
+                    "作业已截止或归档，旧导出包已撤销，请下载正式归档包",
+                    status_code=410,
+                )
             if not self._artifact_available(job, now=now):
                 raise ExportJobError(
                     "EXPORT_ARTIFACT_UNAVAILABLE",
@@ -939,6 +946,49 @@ class ExportJobStore:
             connection.commit()
             return cleaned
 
+    def invalidate_job(
+        self,
+        job_id: str,
+        *,
+        claim_token: str | None = None,
+        error_message: str = "作业已截止或归档，旧导出包已撤销",
+    ) -> bool:
+        """Atomically revoke a temporary artifact and remove its file."""
+
+        now = now_cn_naive()
+        conditions = [_EXPORT_JOBS.c.id == job_id]
+        if claim_token is not None:
+            conditions.extend(
+                [
+                    _EXPORT_JOBS.c.status == "running",
+                    _EXPORT_JOBS.c.claim_token == claim_token,
+                ]
+            )
+        with self._begin() as connection:
+            self._prepare(connection)
+            artifact_path = connection.execute(
+                select(_EXPORT_JOBS.c.artifact_path).where(*conditions)
+            ).scalar_one_or_none()
+            result = connection.execute(
+                update(_EXPORT_JOBS)
+                .where(*conditions)
+                .values(
+                    status="expired",
+                    progress=100,
+                    expires_at=now,
+                    artifact_path=None,
+                    artifact_filename=None,
+                    artifact_media_type=None,
+                    artifact_bytes=None,
+                    error_code="EXPORT_ARCHIVE_SUPERSEDED",
+                    error_message=error_message,
+                    updated_at=now,
+                )
+            )
+            connection.commit()
+        self._remove_artifact(artifact_path)
+        return bool(result.rowcount)
+
     def authorize_owned_job(self, repository: Repository, job: dict[str, Any]) -> None:
         self._authorize_job(repository, job)
 
@@ -975,6 +1025,36 @@ class ExportJobStore:
                 status_code=exc.status_code,
             ) from exc
         return current
+
+    @staticmethod
+    def archive_bypasses_job(repository: Repository, job: dict[str, Any]) -> bool:
+        """Whether an old attachment export may contain now-archived originals."""
+
+        if job.get("export_type") != "archive":
+            return False
+        scope_type = job.get("scope_type")
+        scope_id = str(job.get("scope_id") or "")
+        now = now_cn_naive()
+        if scope_type == "assignment":
+            assignment = repository.get_assignment(scope_id)
+            if assignment is None:
+                return True
+            return (
+                repository.published_archive_for_assignment(scope_id) is not None
+                or assignment.deadline <= now
+            )
+        if scope_type == "course":
+            assignments = repository.list_assignments(course_id=scope_id)
+            if not assignments and repository.get_course(scope_id) is None:
+                return True
+            if repository.list_published_archives_for_course(scope_id):
+                return True
+            # A course artifact built after deadlines remain safe only while all
+            # included attachments are still pre-deadline.  Once any deadline
+            # passes, revoke it rather than trying to infer its historical byte
+            # layout from filenames.
+            return any(assignment.deadline <= now for assignment in assignments)
+        return True
 
 
 def _default_export_root(limits: TransferLimits) -> Path:
@@ -1060,6 +1140,15 @@ class ExportJobService:
         elif scope_type == "assignment":
             assignment = require_manage_assignment(repository, current, scope_id)
             scope_name = assignment.title
+            if export_type == "archive" and (
+                repository.published_archive_for_assignment(scope_id) is not None
+                or assignment.deadline <= now_cn_naive()
+            ):
+                raise ExportJobError(
+                    "EXPORT_ARCHIVE_SUPERSEDED",
+                    "作业已截止或归档，旧附件导出入口已关闭，请下载正式归档包",
+                    status_code=410,
+                )
         else:
             raise ExportJobError("EXPORT_SCOPE_UNSUPPORTED", "导出范围不受支持", status_code=400)
         job = self.store.create_job(
@@ -1110,6 +1199,20 @@ class ExportJobService:
                 page=page,
                 page_size=page_size,
             )
+        invalidated = False
+        for job in result["items"]:
+            if (
+                job.get("status") in _DOWNLOADABLE_STATUSES
+                and self.store.archive_bypasses_job(repository, job)
+            ):
+                invalidated = self.store.invalidate_job(str(job["id"])) or invalidated
+        if invalidated:
+            result = self.store.list_jobs(
+                owner_id=current.user_id,
+                status=status,
+                page=page,
+                page_size=page_size,
+            )
         result["items"] = [self.public_job(job) for job in result["items"]]
         return result
 
@@ -1131,6 +1234,13 @@ class ExportJobService:
         if job is None:
             raise ExportJobError("EXPORT_JOB_NOT_FOUND", "导出任务不存在", status_code=404)
         self.store.authorize_owned_job(repository, job)
+        if self.store.archive_bypasses_job(repository, job):
+            self.store.invalidate_job(str(job["id"]))
+            raise ExportJobError(
+                "EXPORT_ARCHIVE_SUPERSEDED",
+                "作业已截止或归档，旧导出包已撤销，请下载正式归档包",
+                status_code=410,
+            )
         raw_token, expires_at = self.store.create_download_token(job)
         return {
             "url": f"/api/export-jobs/downloads/{raw_token}",
@@ -1231,6 +1341,12 @@ class ExportJobService:
             artifact = self._build_export(repository, job, export)
             # 下载前使用和生成结束时都重新核对当前角色与资源归属。
             self.store.authorize_owned_job(repository, job)
+            if self.store.archive_bypasses_job(repository, job):
+                self.store.invalidate_job(job_id, claim_token=claim_token)
+                if artifact is not None:
+                    _remove_file_quietly(artifact.path)
+                    artifact = None
+                return self._job_public_or_error(job_id)
             if not os.path.isfile(artifact.path):
                 raise ExportJobError(
                     "EXPORT_ARTIFACT_UNAVAILABLE",

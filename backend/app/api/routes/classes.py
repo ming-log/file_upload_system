@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -126,13 +126,38 @@ def _validate_class_payload(body: ClassPayload) -> None:
         raise http_exception_for(ErrorCode.FIELD_TOO_LONG)
 
 
+def _student_has_archive(repository: Repository, student_id: str) -> bool:
+    return any(
+        repository.archive_exists_for_assignment(submission.assignment_id)
+        for submission in repository.list_submissions(student_id=student_id)
+    )
+
+
+def _archive_delete_required(message: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error_code": "ARCHIVE_DELETE_REQUIRED",
+            "message": message,
+            "details": {},
+        },
+    )
+
+
 @router.get("/classes", summary="班级列表")
 def list_classes(
     current: CurrentUser = Depends(require_roles("admin", "teacher")),
     repository: Repository = Depends(get_repository),
 ) -> list[dict[str, Any]]:
     teacher_id = current.user_id if current.role == "teacher" else None
-    return [serialize_class(c) for c in repository.list_classes(teacher_id=teacher_id)]
+    classes = repository.list_classes(teacher_id=teacher_id)
+    teacher_names = repository.teacher_names_by_id(
+        {clazz.teacher_id for clazz in classes}
+    )
+    return [
+        serialize_class(c, teacher_name=teacher_names.get(c.teacher_id, ""))
+        for c in classes
+    ]
 
 
 @router.post("/classes", summary="创建班级")
@@ -176,6 +201,15 @@ def update_class(
                 )
     try:
         with repository.transaction():
+            if repository.archive_exists_for_class(class_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error_code": "CLASS_ARCHIVE_LOCKED",
+                        "message": "班级存在作业归档，不能变更学校或班级信息",
+                        "details": {},
+                    },
+                )
             repository.update_class_details(
                 class_id,
                 school=new_school,
@@ -199,6 +233,8 @@ def delete_class(
 ) -> dict[str, str]:
     require_manage_class(repository, current, class_id)
     with repository.transaction():
+        if repository.archive_exists_for_class(class_id):
+            raise _archive_delete_required("班级存在作业归档，不能级联删除作业与归档")
         repository.delete_class(class_id)
     return {"status": "ok"}
 
@@ -318,6 +354,8 @@ def delete_student(
         raise http_exception_for(ErrorCode.CLASS_NOT_FOUND)
     require_manage_class(repository, current, student.class_id)
     with repository.transaction():
+        if _student_has_archive(repository, student_id):
+            raise _archive_delete_required("该学生存在已归档作业提交，不能删除提交与回执")
         repository.delete_student(student_id)
     return {"status": "ok"}
 

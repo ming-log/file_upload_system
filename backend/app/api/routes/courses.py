@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.access import require_manage_class, require_manage_course
@@ -56,7 +56,13 @@ def list_courses(
             if student is not None and student.class_id
             else []
         )
-    return [serialize_course(c) for c in courses]
+    teacher_names = repository.teacher_names_by_id(
+        {course.teacher_id for course in courses}
+    )
+    return [
+        serialize_course(c, teacher_name=teacher_names.get(c.teacher_id, ""))
+        for c in courses
+    ]
 
 
 @router.post("", summary="创建课程")
@@ -94,6 +100,15 @@ def update_course(
     elif not repository.class_exists(body.classId):
         raise http_exception_for(ErrorCode.CLASS_NOT_FOUND)
     with repository.transaction():
+        if repository.archive_exists_for_course(course_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "COURSE_ARCHIVE_LOCKED",
+                    "message": "课程存在归档记录，不能变更课程归属或名称",
+                    "details": {},
+                },
+            )
         course.semester = body.semester.strip()
         course.name = body.name.strip()
         course.class_id = body.classId
@@ -108,5 +123,14 @@ def delete_course(
 ) -> dict[str, str]:
     require_manage_course(repository, current, course_id)
     with repository.transaction():
+        if repository.archive_exists_for_course(course_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "ARCHIVE_DELETE_REQUIRED",
+                    "message": "课程存在归档记录，不能级联删除作业与归档",
+                    "details": {},
+                },
+            )
         repository.delete_course(course_id)
     return {"status": "ok"}

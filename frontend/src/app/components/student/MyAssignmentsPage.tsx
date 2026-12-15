@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   CheckCircle2,
   Clock,
   Download,
@@ -17,9 +18,8 @@ import { motion } from 'motion/react';
 import { useApp } from '../../context';
 import {
   ApiError,
-  apiErrorFromResponse,
-  getAuthHeaders,
   isAuthExpiredError,
+  newOperationId,
   submissionsApi,
 } from '../../api';
 import {
@@ -27,9 +27,13 @@ import {
   formatDateTime,
   getCurrentTimeMs,
   parseDateTime,
-  syncServerTime,
 } from '../../datetime';
-import type { Assignment, Submission, SubmittedFile } from '../../types';
+import {
+  SUBMISSION_DOWNLOAD_FAILURE_MESSAGE,
+  SUBMISSION_DOWNLOAD_STARTED_MESSAGE,
+  startSubmissionDownload,
+} from '../../nativeDownload';
+import type { Assignment, AssignmentArchive, Submission, SubmittedFile } from '../../types';
 import {
   AnimatedCheckmark,
   EASE_OUT,
@@ -37,6 +41,11 @@ import {
   SPRING_SNAPPY,
   triggerSubtleConfetti,
 } from '../ui/motion-primitives';
+import { useAssignmentArchives } from '../archive/useAssignmentArchives';
+import {
+  archiveHidesOriginalAttachments,
+  studentArchiveHint,
+} from '../archive/archive';
 import {
   addSubmissionFiles,
   canSubmitInState,
@@ -55,24 +64,71 @@ import {
   cancelResumableUpload,
   latestResumeStateForAssignment,
   loadResumeStates,
+  queryResumableUploadResult,
   runResumableUpload,
+  shouldUseResumableUpload,
   verifyReselectedFiles,
   type PersistedResumeState,
 } from './resumableUpload';
+import {
+  buildQuickSubmissionRequestOptions,
+  isConfirmedSubmissionReceipt,
+  receiptOperationIds,
+  phaseUploadProgress,
+  quickUploadProgress,
+  type UploadProgress,
+} from './uploadProgress';
 
 const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
-const RESUMABLE_AUTO_THRESHOLD_BYTES = 8 * 1024 * 1024;
 type StudentFilter = 'all' | 'pending' | 'submitted' | 'overdue';
 type UploadMode = 'quick' | 'resumable';
+
+function formatUploadSpeed(bytesPerSecond: number): string {
+  return `${formatByteSize(bytesPerSecond)}/s`;
+}
+
+function formatUploadRemaining(remainingMs: number): string {
+  const seconds = Math.max(1, Math.ceil(remainingMs / 1000));
+  if (seconds < 60) return `约 ${seconds} 秒`;
+  const minutes = Math.ceil(seconds / 60);
+  return `约 ${minutes} 分钟`;
+}
+
+function uploadStageText(progress: UploadProgress): string {
+  const suffix = progress.percent === null ? '' : ` · ${progress.percent}%`;
+  switch (progress.phase) {
+    case 'preparing':
+      return `${progress.resuming ? '正在核对原文件' : '正在检查文件'}${suffix}`;
+    case 'uploading':
+      return `${progress.resuming ? '继续上传' : '正在上传文件'}${suffix}`;
+    case 'verifying':
+      return `正在校验文件${suffix}`;
+    case 'committing':
+      return `正在保存作业${suffix}`;
+    case 'succeeded':
+      return `作业提交成功${suffix}`;
+  }
+}
+
 type SubmitWithProgress = (
   assignmentId: string,
   files: File[],
   comment: string,
   options?: {
-    onProgress?: (percent: number) => void;
+    onProgress?: (progress: UploadProgress) => void;
     signal?: AbortSignal;
+    operationId?: string;
   },
 ) => Promise<Submission>;
+
+function submittedReceiptIdentity(submission: Submission | null | undefined) {
+  if (!submission) return undefined;
+  return {
+    id: submission.id,
+    submittedAt: submission.submittedAt,
+    operationIds: receiptOperationIds(submission),
+  };
+}
 
 function pageErrorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) return error.message || fallback;
@@ -119,14 +175,17 @@ function useCurrentTime(intervalMs = 15_000) {
 function SubmissionReceiptView({
   submission,
   onDownload,
-  downloadingKey,
+  downloadingKeys,
+  archive = null,
   compact = false,
 }: {
   submission: Submission;
   onDownload: (submissionId: string, file: SubmittedFile) => void;
-  downloadingKey: string | null;
+  downloadingKeys: ReadonlySet<string>;
+  archive?: AssignmentArchive | null;
   compact?: boolean;
 }) {
+  const archived = archiveHidesOriginalAttachments(archive);
   if (compact) {
     const trimmedComment = submission.comment?.trim();
     return (
@@ -138,23 +197,51 @@ function SubmissionReceiptView({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {submission.files.map(file => {
             const key = `${submission.id}:${file.storageId || file.name}`;
+            const isPreparing = downloadingKeys.has(key);
+            if (archived) {
+              return (
+                <span
+                  key={key}
+                  className="inline-flex max-w-[260px] items-center gap-1 rounded border border-[#EFF0F1] bg-white px-2 py-0.5 text-xs text-[#646A73]"
+                  title="作业已归档，单附件下载已关闭"
+                >
+                  <Paperclip className="h-3 w-3 shrink-0 text-[#8F959E]" aria-hidden="true" />
+                  <span className="truncate">{file.name}</span>
+                  <span className="shrink-0 tabular-nums text-[#8F959E]">({formatByteSize(file.size)})</span>
+                </span>
+              );
+            }
             return (
               <button
                 key={key}
                 type="button"
                 onClick={() => onDownload(submission.id, file)}
-                disabled={!file.storageId || downloadingKey === key}
-                title={file.storageId ? `下载 ${file.name}` : '该历史附件没有可下载的存储标识'}
-                aria-label={file.storageId ? `下载已提交文件 ${file.name}` : `${file.name} 无法下载`}
+                disabled={!file.storageId || isPreparing}
+                title={isPreparing ? `正在准备下载 ${file.name}` : file.storageId ? `下载 ${file.name}` : '该历史附件没有可下载的存储标识'}
+                aria-label={isPreparing ? `正在准备下载 ${file.name}` : file.storageId ? `下载已提交文件 ${file.name}` : `${file.name} 无法下载`}
                 className="inline-flex max-w-[260px] items-center gap-1 rounded border border-[#DEE0E3] bg-white px-2 py-0.5 text-left text-xs text-[#1F2329] transition-colors hover:border-[#3370FF]/50 hover:text-[#3370FF] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <Paperclip className="h-3 w-3 shrink-0 text-[#8F959E]" aria-hidden="true" />
-                <span className="truncate">{file.name}</span>
-                <span className="shrink-0 tabular-nums text-[#8F959E]">({formatByteSize(file.size)})</span>
-                {file.storageId && <Download className="h-3 w-3 shrink-0 text-[#8F959E]" aria-hidden="true" />}
+                {isPreparing ? (
+                  <>
+                    <span className="truncate">正在准备下载…</span>
+                    <span className="h-3 w-3 shrink-0 animate-spin rounded-full border border-[#C9CDD4] border-t-[#3370FF]" aria-hidden="true" />
+                  </>
+                ) : (
+                  <>
+                    <span className="truncate">{file.name}</span>
+                    <span className="shrink-0 tabular-nums text-[#8F959E]">({formatByteSize(file.size)})</span>
+                    {file.storageId && <Download className="h-3 w-3 shrink-0 text-[#8F959E]" aria-hidden="true" />}
+                  </>
+                )}
               </button>
             );
           })}
+          {archived && (
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-[#646A73]">
+              <Archive className="h-3.5 w-3.5" aria-hidden="true" />作业已归档
+            </span>
+          )}
         </div>
         {trimmedComment && (
           <span className="max-w-full truncate text-[#646A73]" title={`备注：${trimmedComment}`}>
@@ -177,23 +264,50 @@ function SubmissionReceiptView({
       <div className="mt-2 flex flex-wrap gap-2">
         {submission.files.map(file => {
           const key = `${submission.id}:${file.storageId || file.name}`;
+          const isPreparing = downloadingKeys.has(key);
+          if (archived) {
+            return (
+              <span
+                key={key}
+                className="inline-flex min-h-8 max-w-full items-center gap-1 rounded-md border border-[#EFF0F1] bg-white px-2.5 py-1 text-xs text-[#646A73]"
+              >
+                <Paperclip className="h-3.5 w-3.5 shrink-0 text-[#8F959E]" aria-hidden="true" />
+                <span className="truncate">{file.name}</span>
+                <span className="shrink-0 tabular-nums text-[#8F959E]">({formatByteSize(file.size)})</span>
+              </span>
+            );
+          }
           return (
             <button
               key={key}
               type="button"
               onClick={() => onDownload(submission.id, file)}
-              disabled={!file.storageId || downloadingKey === key}
-              title={file.storageId ? `下载 ${file.name}` : '该历史附件没有可下载的存储标识'}
-              aria-label={file.storageId ? `下载已提交文件 ${file.name}` : `${file.name} 无法下载`}
+              disabled={!file.storageId || isPreparing}
+              title={isPreparing ? `正在准备下载 ${file.name}` : file.storageId ? `下载 ${file.name}` : '该历史附件没有可下载的存储标识'}
+              aria-label={isPreparing ? `正在准备下载 ${file.name}` : file.storageId ? `下载已提交文件 ${file.name}` : `${file.name} 无法下载`}
               className="inline-flex min-h-8 max-w-full items-center gap-1 rounded-md border border-[#DEE0E3] bg-white px-2.5 py-1 text-left text-xs text-[#1F2329] transition-colors hover:border-[#3370FF]/50 hover:text-[#3370FF] disabled:cursor-not-allowed disabled:opacity-60"
             >
               <Paperclip className="h-3.5 w-3.5 shrink-0 text-[#8F959E]" aria-hidden="true" />
-              <span className="truncate">{file.name}</span>
-              <span className="shrink-0 tabular-nums text-[#8F959E]">({formatByteSize(file.size)})</span>
-              {file.storageId && <Download className="h-3.5 w-3.5 shrink-0 text-[#8F959E]" aria-hidden="true" />}
+              {isPreparing ? (
+                <>
+                  <span className="truncate">正在准备下载…</span>
+                  <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border border-[#C9CDD4] border-t-[#3370FF]" aria-hidden="true" />
+                </>
+              ) : (
+                <>
+                  <span className="truncate">{file.name}</span>
+                  <span className="shrink-0 tabular-nums text-[#8F959E]">({formatByteSize(file.size)})</span>
+                  {file.storageId && <Download className="h-3.5 w-3.5 shrink-0 text-[#8F959E]" aria-hidden="true" />}
+                </>
+              )}
             </button>
           );
         })}
+        {archived && (
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-[#646A73]">
+            <Archive className="h-3.5 w-3.5" aria-hidden="true" />作业已归档，单附件下载已关闭
+          </span>
+        )}
       </div>
       <p className="mt-2 whitespace-pre-wrap break-words text-xs text-[#646A73]">
         备注：{submission.comment || '未填写'}
@@ -243,6 +357,17 @@ export function MyAssignmentsPage() {
       .sort((a, b) => compareStudentStates(a.state, a.deadlineMs, b.state, b.deadlineMs));
   }, [assignments, myCourses, submissions, currentUser?.id, nowMs]);
 
+  const archiveTargets = useMemo(
+    () => decoratedAssignments
+      .filter(item => item.deadlineMs !== null && item.deadlineMs <= nowMs)
+      .map(item => ({ id: item.assignment.id, deadline: item.assignment.deadline })),
+    [decoratedAssignments, nowMs],
+  );
+  const archiveState = useAssignmentArchives(archiveTargets, {
+    enabled: !!currentUser,
+  });
+  const getArchive = (assignmentId: string) => archiveState.archives[assignmentId];
+
   const [activeFilter, setActiveFilter] = useState<StudentFilter>('all');
   const [detailsAssignmentId, setDetailsAssignmentId] = useState<string | null>(null);
   const [submitOpen, setSubmitOpen] = useState(false);
@@ -254,7 +379,7 @@ export function MyAssignmentsPage() {
   const [submissionError, setSubmissionError] = useState('');
   const [pageNotice, setPageNotice] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [progress, setProgress] = useState<number | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
   const [cancelConfirm, setCancelConfirm] = useState(false);
   const [abandonConfirm, setAbandonConfirm] = useState(false);
   const [cleanupResumeConfirm, setCleanupResumeConfirm] = useState(false);
@@ -264,18 +389,19 @@ export function MyAssignmentsPage() {
   const [canOverrideUncertain, setCanOverrideUncertain] = useState(false);
   const [checkingReceipt, setCheckingReceipt] = useState(false);
   const [dragActive, setDragActive] = useState(false);
-  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [downloadingKeys, setDownloadingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [resumeState, setResumeState] = useState<PersistedResumeState | null>(null);
   const [pendingResumes, setPendingResumes] = useState<PersistedResumeState[]>([]);
   const [verifyingResumeFiles, setVerifyingResumeFiles] = useState(false);
   const [resumeMatchError, setResumeMatchError] = useState('');
-  const [resumableBytes, setResumableBytes] = useState<{ uploaded: number; total: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const operationRef = useRef(0);
+  const downloadLocksRef = useRef(new Set<string>());
   const abortControllerRef = useRef<AbortController | null>(null);
   const submittingRef = useRef(false);
   const baselineSubmissionRef = useRef<Submission | undefined>(undefined);
+  const activeSubmissionOperationIdRef = useRef<string | null>(null);
   const celebratedReceiptRef = useRef<string | null>(null);
   const submitWithProgress = submitAssignment as unknown as SubmitWithProgress;
 
@@ -315,7 +441,7 @@ export function MyAssignmentsPage() {
     ? submissionBlockingError(files, comment, selectedPolicy)
     : null;
   const uploadMode: UploadMode =
-    resumeState || selectedUsage.totalBytes > RESUMABLE_AUTO_THRESHOLD_BYTES
+    shouldUseResumableUpload(selectedUsage.totalBytes, !!resumeState)
       ? 'resumable'
       : 'quick';
 
@@ -361,7 +487,7 @@ export function MyAssignmentsPage() {
     setFileIssues([]);
     setFileNotice('');
     setSubmissionError('');
-    setProgress(null);
+    setUploadProgress(null);
     setSubmitting(false);
     setCancelConfirm(false);
     setCleanupResumeConfirm(false);
@@ -374,9 +500,9 @@ export function MyAssignmentsPage() {
     setResumeState(null);
     setVerifyingResumeFiles(false);
     setResumeMatchError('');
-    setResumableBytes(null);
     if (currentUser?.id) setPendingResumes(loadResumeStates(currentUser.id));
     baselineSubmissionRef.current = undefined;
+    activeSubmissionOperationIdRef.current = null;
     setDragActive(false);
     if (notice) setPageNotice(notice);
     // 保持在回执窗口内，直到学生主动关闭后再刷新页面摘要，避免整页进入加载态
@@ -412,14 +538,13 @@ export function MyAssignmentsPage() {
     setResumeState(savedResume);
     setComment(savedResume?.comment || '');
     setResumeMatchError('');
-    setResumableBytes(null);
     setFiles([]);
     setFileIssues([]);
     setFileNotice(savedResume
       ? '检测到未完成上传。请重新选择原来的全部文件，核对一致后只补传尚未完成的部分。'
       : '');
     setSubmissionError('');
-    setProgress(null);
+    setUploadProgress(null);
     setCancelConfirm(false);
     setReceipt(null);
     setReceiptNeedsRefresh(false);
@@ -428,6 +553,7 @@ export function MyAssignmentsPage() {
     setCheckingReceipt(false);
     setAbandonConfirm(false);
     baselineSubmissionRef.current = getMySubmission(assignment.id);
+    activeSubmissionOperationIdRef.current = null;
     setPageNotice('');
     setSubmitOpen(true);
   };
@@ -439,16 +565,14 @@ export function MyAssignmentsPage() {
       setResumeMatchError('');
       setSubmissionError('');
       setFileNotice('正在核对原文件，请勿关闭窗口…');
-      void verifyReselectedFiles(resumeState, incoming, (hashed, total) => {
-        setProgress(total > 0 ? Math.min(99, Math.round((hashed / total) * 10)) : null);
-      }).then(prepared => {
+      void verifyReselectedFiles(resumeState, incoming).then(prepared => {
         setFiles(prepared.map(item => item.file));
         setFileIssues([]);
         setFileNotice(`原文件核对一致（共 ${prepared.length} 个），接下来只补传尚未上传的部分。`);
-        setProgress(null);
+        setUploadProgress(null);
       }).catch(error => {
         setFiles([]);
-        setProgress(null);
+        setUploadProgress(null);
         setResumeMatchError(
           error instanceof ResumeMatchError
             ? `${error.message}。请原样重新选择同一批文件。`
@@ -467,7 +591,9 @@ export function MyAssignmentsPage() {
     );
     setFiles(result.files);
     setFileIssues(result.issues);
-    const willUseResumable = result.files.reduce((sum, file) => sum + file.size, 0) > RESUMABLE_AUTO_THRESHOLD_BYTES;
+    const willUseResumable = shouldUseResumableUpload(
+      result.files.reduce((sum, file) => sum + file.size, 0),
+    );
     if (result.addedCount > 0) {
       if (result.issues.length > 0) {
         setFileNotice(`已加入 ${result.addedCount} 个有效文件，${result.issues.length} 个问题文件未加入。`);
@@ -505,29 +631,32 @@ export function MyAssignmentsPage() {
 
   const downloadFile = async (submissionId: string, file: SubmittedFile) => {
     if (!file.storageId) return;
+    const sourceSubmission = submissions.find(item => item.id === submissionId);
+    if (sourceSubmission && archiveHidesOriginalAttachments(getArchive(sourceSubmission.assignmentId))) {
+      setPageNotice('作业已归档，单附件下载入口已关闭；提交回执信息和本地已保存文件不受影响。');
+      return;
+    }
     const key = `${submissionId}:${file.storageId}`;
-    setDownloadingKey(key);
+    if (downloadLocksRef.current.has(key)) return;
+    downloadLocksRef.current.add(key);
+    setDownloadingKeys(current => new Set(current).add(key));
     setPageNotice('');
     try {
-      const response = await fetch(submissionsApi.fileUrl(submissionId, file.storageId), {
-        headers: getAuthHeaders(),
+      const token = await submissionsApi.createFileDownloadToken(submissionId, file.storageId);
+      startSubmissionDownload(token.url, {
+        onError: () => setPageNotice(SUBMISSION_DOWNLOAD_FAILURE_MESSAGE),
       });
-      if (!response.ok) throw await apiErrorFromResponse(response, '下载失败');
-      syncServerTime(response.headers.get('Date'));
-      const blob = await response.blob();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = file.name;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      setPageNotice(SUBMISSION_DOWNLOAD_STARTED_MESSAGE);
     } catch (error) {
       if (isAuthExpiredError(error)) return;
       setPageNotice(error instanceof ApiError ? error.message || '下载失败' : '下载失败，请稍后重试');
     } finally {
-      setDownloadingKey(null);
+      downloadLocksRef.current.delete(key);
+      setDownloadingKeys(current => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -557,35 +686,47 @@ export function MyAssignmentsPage() {
     }
 
     const operationId = ++operationRef.current;
+    const submissionOperationId = newOperationId();
+    activeSubmissionOperationIdRef.current = submissionOperationId;
     submittingRef.current = true;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     setSubmitting(true);
     setCancelConfirm(false);
     setSubmissionError('');
-    setProgress(null);
+    setUploadProgress(quickUploadProgress(0, selectedUsage.totalBytes));
 
     try {
-      let result = await submitWithProgress(
+      let result: Submission | undefined = await submitWithProgress(
         selectedAssignment.id,
         files,
         comment,
-        {
-          onProgress: percent => {
+        buildQuickSubmissionRequestOptions(
+          submissionOperationId,
+          next => {
             if (operationRef.current !== operationId) return;
-            const normalized = Math.max(0, Math.min(100, Math.round(percent)));
-            setProgress(normalized);
+            setUploadProgress(next);
           },
-          signal: controller.signal,
-        },
+          controller.signal,
+        ),
       );
 
-      // 兼容上下文尚未返回响应对象的短窗口：只从服务端读取回执，绝不以本地时间伪造服务端时间。
+      // 兼容上下文未返回响应对象的短窗口。以本次 operationId 精确核对回执，
+      // 不能把同一学生和作业的旧记录误当成本次成功。
       if (!result) {
         const latestSubmissions = await submissionsApi.list();
-        result = latestSubmissions.find(item =>
-          item.assignmentId === selectedAssignment.id && item.studentId === currentUser.id,
-        ) as Submission;
+        const latest = latestSubmissions
+          .filter(item => item.assignmentId === selectedAssignment.id
+            && item.studentId === currentUser.id)
+          .sort((left, right) =>
+            (parseDateTime(right.submittedAt)?.getTime() ?? 0)
+            - (parseDateTime(left.submittedAt)?.getTime() ?? 0))[0];
+        const baseline = baselineSubmissionRef.current;
+        result = isConfirmedSubmissionReceipt(
+          submittedReceiptIdentity(latest),
+          baseline,
+          submissionOperationId,
+        ) ? latest : undefined;
       }
 
       if (operationRef.current !== operationId) return;
@@ -598,7 +739,7 @@ export function MyAssignmentsPage() {
         setResultUncertain(false);
         setCanOverrideUncertain(false);
         setAbandonConfirm(false);
-        setProgress(100);
+        setUploadProgress(phaseUploadProgress('succeeded', selectedUsage.totalBytes));
         setFiles([]);
         setFileIssues([]);
         setFileNotice('');
@@ -611,13 +752,13 @@ export function MyAssignmentsPage() {
         setResultUncertain(true);
         setCanOverrideUncertain(false);
         setSubmissionError('已停止等待上传结果。服务器可能已经收到并保存本次提交，当前无法确认；请先重新读取回执，确认后再决定是否重交。本次文件与备注已保留。');
-        setProgress(null);
+        setUploadProgress(null);
         return;
       }
       if (isAuthExpiredError(error)) return;
       if (error instanceof ApiError && error.code === 'DEADLINE_PASSED') {
         setSubmissionError('已超过截止时间，服务器未接收本次提交。正在刷新作业状态，原回执不会被改动。');
-        setProgress(null);
+        setUploadProgress(null);
         void retryPage().catch(() => undefined);
         return;
       }
@@ -636,7 +777,7 @@ export function MyAssignmentsPage() {
       setSubmissionError(uncertain
         ? '提交结果无法确认：服务器可能已经保存本次提交。请先重新读取回执，确认后再决定是否重交；本次文件与备注已保留。'
         : `${message || '提交失败，请重试'}。本次文件与备注已保留。`);
-      setProgress(null);
+      setUploadProgress(null);
     } finally {
       if (operationRef.current === operationId) {
         abortControllerRef.current = null;
@@ -702,8 +843,6 @@ export function MyAssignmentsPage() {
     setCancelConfirm(false);
     setSubmissionError('');
     setResumeMatchError('');
-    setProgress(0);
-    setResumableBytes(null);
 
     try {
       const result = await runResumableUpload({
@@ -718,14 +857,9 @@ export function MyAssignmentsPage() {
           setResumeState(next);
           setPendingResumes(loadResumeStates(currentUser.id));
         },
-        onProgress: (uploaded, total, phase) => {
+        onProgress: next => {
           if (operationRef.current !== operationId) return;
-          setResumableBytes({ uploaded, total });
-          if (phase === 'verify' && total > 0) {
-            setProgress(Math.min(10, Math.round((uploaded / total) * 10)));
-          } else if (total > 0) {
-            setProgress(Math.max(10, Math.min(99, Math.round((uploaded / total) * 100))));
-          }
+          setUploadProgress(next);
         },
       });
       if (operationRef.current !== operationId) return;
@@ -735,7 +869,7 @@ export function MyAssignmentsPage() {
       setResultUncertain(false);
       setCanOverrideUncertain(false);
       setAbandonConfirm(false);
-      setProgress(100);
+      setUploadProgress(phaseUploadProgress('succeeded', selectedUsage.totalBytes, { resuming: true }));
       setFiles([]);
       setFileIssues([]);
       setFileNotice('');
@@ -748,15 +882,24 @@ export function MyAssignmentsPage() {
         || (error instanceof ApiError && error.code === 'REQUEST_ABORTED')) {
         setResultUncertain(false);
         setCanOverrideUncertain(false);
-        setProgress(null);
+        setUploadProgress(null);
         setSubmissionError('上传已暂停。已经上传的部分保存在服务器，文件和备注仍保留在当前窗口；可点击“继续断点上传”。刷新后请重新选择原来的整批文件。');
         return;
       }
       if (isAuthExpiredError(error)) return;
+      if (error instanceof ApiError && error.code === 'COMPLETION_UNCERTAIN') {
+        setResultUncertain(true);
+        setCanOverrideUncertain(false);
+        setUploadProgress(current => current?.phase === 'committing'
+          ? current
+          : phaseUploadProgress('committing', selectedUsage.totalBytes, { resuming: true }));
+        setSubmissionError('提交结果待确认：服务器可能已经收到保存指令。请点击“查询提交结果”，确认前不要重新提交。文件与备注仍保留在当前窗口。');
+        return;
+      }
       if (error instanceof ResumeMatchError) {
         setFiles([]);
         setResumeMatchError(`${error.message}。请重新选择与上次完全相同的文件。`);
-        setProgress(null);
+        setUploadProgress(null);
         return;
       }
       const code = error instanceof ApiError ? error.code : undefined;
@@ -769,7 +912,7 @@ export function MyAssignmentsPage() {
         setPendingResumes(loadResumeStates(currentUser.id));
         setResultUncertain(false);
         setCanOverrideUncertain(false);
-        setProgress(null);
+        setUploadProgress(null);
         setSubmissionError(pageErrorText(error, '断点上传已失效，请重新选择文件提交。'));
         return;
       }
@@ -779,7 +922,7 @@ export function MyAssignmentsPage() {
       );
       setResultUncertain(false);
       setCanOverrideUncertain(false);
-      setProgress(null);
+      setUploadProgress(null);
       setSubmissionError(`${message} 已保存的内容不会丢失。`);
     } finally {
       if (operationRef.current === operationId) {
@@ -808,16 +951,23 @@ export function MyAssignmentsPage() {
   };
 
   const stopWaitingForReceipt = () => {
+    const wasCommitting = uploadProgress?.phase === 'committing';
     abortControllerRef.current?.abort();
     submittingRef.current = false;
     setSubmitting(false);
-    setProgress(null);
     setCancelConfirm(false);
     setAbandonConfirm(false);
+    if (uploadMode === 'resumable' && resumeState && wasCommitting) {
+      setResultUncertain(true);
+      setCanOverrideUncertain(false);
+      setSubmissionError('提交结果待确认：服务器可能已经收到保存指令。请点击“查询提交结果”，确认前不要重新提交。文件与备注仍保留在当前窗口。');
+      return;
+    }
+    setUploadProgress(null);
     if (uploadMode === 'resumable' && resumeState) {
       setResultUncertain(false);
       setCanOverrideUncertain(false);
-      setSubmissionError('上传已暂停。已经上传的内容保存在服务器，文件和备注仍保留；点击“继续断点上传”即可只补传未完成的部分。');
+      setSubmissionError('上传已暂停。已经上传的内容保存在服务器，文件和备注仍保留；点击“继续断点上传”即可只补传未完成的部分。刷新后请重新选择原来的整批文件。');
       return;
     }
     setResultUncertain(true);
@@ -830,21 +980,41 @@ export function MyAssignmentsPage() {
     setCheckingReceipt(true);
     setSubmissionError('');
     try {
+      if (uploadMode === 'resumable' && resumeState?.uploadId) {
+        const submission = await queryResumableUploadResult(resumeState, {
+          timeoutMs: 65_000,
+        });
+        setResumeState(null);
+        setReceipt(submission);
+        setReceiptNeedsRefresh(true);
+        setResultUncertain(false);
+        setCanOverrideUncertain(false);
+        setUploadProgress(phaseUploadProgress('succeeded', selectedUsage.totalBytes, { resuming: true }));
+        setFiles([]);
+        setFileIssues([]);
+        setFileNotice('');
+        setSubmissionError('');
+        setPendingResumes(currentUser.id ? loadResumeStates(currentUser.id) : []);
+        return;
+      }
+
       const latestSubmissions = await submissionsApi.list();
       const matches = latestSubmissions
         .filter(item => item.assignmentId === selectedAssignment.id && item.studentId === currentUser.id)
         .sort((a, b) => (parseDateTime(b.submittedAt)?.getTime() ?? 0) - (parseDateTime(a.submittedAt)?.getTime() ?? 0));
       const latest = matches[0];
       const baseline = baselineSubmissionRef.current;
-      const receiptChanged = !!latest && (!baseline
-        || latest.id !== baseline.id
-        || latest.submittedAt !== baseline.submittedAt);
+      const receiptChanged = isConfirmedSubmissionReceipt(
+        submittedReceiptIdentity(latest),
+        baseline,
+        activeSubmissionOperationIdRef.current,
+      );
       if (receiptChanged) {
         setReceipt(latest);
         setReceiptNeedsRefresh(true);
         setResultUncertain(false);
         setCanOverrideUncertain(false);
-        setProgress(100);
+        setUploadProgress(phaseUploadProgress('succeeded', selectedUsage.totalBytes));
         setFiles([]);
         setFileIssues([]);
         setFileNotice('');
@@ -858,7 +1028,12 @@ export function MyAssignmentsPage() {
     } catch (error) {
       if (isAuthExpiredError(error)) return;
       setCanOverrideUncertain(false);
-      setSubmissionError(pageErrorText(error, '重新读取回执失败，请检查网络后重试。服务器状态仍未确认，请不要重复提交。'));
+      setSubmissionError(pageErrorText(
+        error,
+        uploadMode === 'resumable'
+          ? '查询提交结果失败。服务器状态仍未确认，请勿重复提交，可稍后再次查询。'
+          : '重新读取回执失败，请检查网络后重试。服务器状态仍未确认，请不要重复提交。',
+      ));
     } finally {
       setCheckingReceipt(false);
     }
@@ -1016,6 +1191,8 @@ export function MyAssignmentsPage() {
                   const config = statusConfig[state];
                   const canSubmit = canSubmitInState(state);
                   const isSubmitted = !!submission;
+                  const assignmentArchive = getArchive(assignment.id);
+                  const archiveNote = studentArchiveHint(assignmentArchive, assignment.deadline, nowMs);
                   const isSoon = state === 'pending'
                     && deadlineMs !== null
                     && deadlineMs > nowMs
@@ -1102,9 +1279,16 @@ export function MyAssignmentsPage() {
                           <SubmissionReceiptView
                             submission={submission}
                             onDownload={downloadFile}
-                            downloadingKey={downloadingKey}
+                            downloadingKeys={downloadingKeys}
+                            archive={assignmentArchive}
                             compact
                           />
+                        </div>
+                      )}
+                      {archiveNote && (
+                        <div className="mt-2 flex items-start gap-1.5 rounded-md border border-[#EFF0F1] bg-[#FAFBFC] px-3 py-2 text-xs leading-5 text-[#646A73]" role="status">
+                          <Archive className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8F959E]" aria-hidden="true" />
+                          <span>{archiveNote}</span>
                         </div>
                       )}
                     </motion.article>
@@ -1144,6 +1328,8 @@ export function MyAssignmentsPage() {
               {detailsAssignment && (() => {
                 const state = getState(detailsAssignment);
                 const submission = getMySubmission(detailsAssignment.id);
+                const assignmentArchive = getArchive(detailsAssignment.id);
+                const archiveNote = studentArchiveHint(assignmentArchive, detailsAssignment.deadline, nowMs);
                 return (
                   <div className="space-y-4">
                     <div>
@@ -1167,11 +1353,18 @@ export function MyAssignmentsPage() {
                         截止时刻前（含截止时刻）可提交；最终以服务器收到完整提交并校验时间为准。
                       </p>
                     </div>
+                    {archiveNote && (
+                      <div className="flex items-start gap-2 rounded-md border border-[#EFF0F1] bg-[#FAFBFC] px-3 py-2 text-xs leading-5 text-[#646A73]" role="status">
+                        <Archive className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#8F959E]" aria-hidden="true" />
+                        <span>{archiveNote}</span>
+                      </div>
+                    )}
                     {submission ? (
                       <SubmissionReceiptView
                         submission={submission}
                         onDownload={downloadFile}
-                        downloadingKey={downloadingKey}
+                        downloadingKeys={downloadingKeys}
+                        archive={assignmentArchive}
                       />
                     ) : (
                       <div className="rounded-md border border-[#EFF0F1] bg-[#FAFBFC] p-4 text-sm text-[#646A73]">
@@ -1241,7 +1434,8 @@ export function MyAssignmentsPage() {
                   <SubmissionReceiptView
                     submission={receipt}
                     onDownload={downloadFile}
-                    downloadingKey={downloadingKey}
+                    downloadingKeys={downloadingKeys}
+                    archive={selectedAssignment ? getArchive(selectedAssignment.id) : undefined}
                   />
                 </div>
               ) : selectedAssignment && (
@@ -1497,39 +1691,87 @@ export function MyAssignmentsPage() {
                     截止时刻前可提交；最终以服务器保存结果为准。
                   </p>
 
-                  {submitting && (
+                  {(submitting || resultUncertain) && uploadProgress && (
                     <div className="rounded-md border border-[#E8F0FF] bg-[#F5F8FF] p-3" aria-live="polite">
-                      <div className="flex items-center justify-between text-sm text-[#245BDB]">
-                        <span>
-                          {progress === 100
-                            ? '服务器正在校验并保存…'
-                            : uploadMode === 'resumable'
-                              ? progress === null
-                                ? '断点上传处理中…'
-                                : `断点上传 ${progress}%`
-                              : progress === null
-                                ? '正在上传…'
-                                : `正在上传 ${progress}%`}
-                        </span>
-                        {progress !== null && <span>{progress}%</span>}
+                      <div className="flex items-center justify-between gap-3 text-sm text-[#245BDB]">
+                        <span className="font-medium">提交进度</span>
+                        <span className="text-right tabular-nums">{uploadStageText(uploadProgress)}</span>
                       </div>
                       <div
                         className="mt-2 h-2 overflow-hidden rounded-full bg-[#E8F0FF]"
                         role="progressbar"
-                        aria-label="上传进度"
+                        aria-label="提交进度"
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={progress ?? undefined}
+                        aria-valuenow={uploadProgress.percent ?? undefined}
                       >
                         <div
-                          className={`h-full rounded-full bg-[#3370FF] transition-[width] duration-300 ease-out ${progress === null ? 'w-1/3 animate-pulse' : ''}`}
-                          style={progress === null ? undefined : { width: `${progress}%` }}
+                          className={`h-full rounded-full bg-[#3370FF] transition-[width] duration-300 ease-out ${uploadProgress.percent === null ? 'w-1/3 animate-pulse' : ''}`}
+                          style={uploadProgress.percent === null ? undefined : { width: `${uploadProgress.percent}%` }}
                         />
                       </div>
-                      {uploadMode === 'resumable' && resumableBytes && (
-                        <p className="mt-2 text-xs text-[#245BDB]">
-                          服务器已接收 {formatByteSize(resumableBytes.uploaded)} / {formatByteSize(resumableBytes.total)}；尚未完成的部分会在继续时自动补传。
+                      {uploadProgress.phase === 'preparing' && uploadProgress.totalBytes !== null && (
+                        <p className="mt-2 text-xs tabular-nums text-[#245BDB]">
+                          {uploadProgress.resuming ? '本地已核对' : '本地已检查'}
+                          {' '}{formatByteSize(uploadProgress.localBytes || 0)}
+                          {' / '}{formatByteSize(uploadProgress.totalBytes)}
                         </p>
+                      )}
+                      {uploadProgress.phase === 'uploading' && (
+                        <div className="mt-2 space-y-1 text-xs tabular-nums text-[#245BDB]">
+                          {uploadProgress.totalBytes !== null ? (
+                            <p>
+                              已发送 {formatByteSize((uploadProgress.confirmedBytes || 0) + (uploadProgress.inFlightBytes || 0))}
+                              {' / '}{formatByteSize(uploadProgress.totalBytes)}
+                            </p>
+                          ) : (
+                            <p>正在等待浏览器报告传输量</p>
+                          )}
+                          {uploadMode === 'resumable' && uploadProgress.totalBytes !== null && (
+                            <p>
+                              服务器已接收 {formatByteSize(uploadProgress.confirmedBytes || 0)}
+                              {' / '}{formatByteSize(uploadProgress.totalBytes)}
+                            </p>
+                          )}
+                          {uploadProgress.awaitingConfirmation && (
+                            <p className="flex items-center gap-1.5 font-medium">
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#3370FF]" aria-hidden="true" />
+                              等待服务器确认
+                            </p>
+                          )}
+                          {uploadProgress.resumedFromBytes !== undefined
+                            && uploadProgress.resumedFromBytes > 0
+                            && uploadProgress.totalBytes !== null && (
+                            <p>
+                              已恢复至服务器确认的位置（{formatByteSize(uploadProgress.resumedFromBytes)}
+                              {' / '}{formatByteSize(uploadProgress.totalBytes)}）
+                            </p>
+                          )}
+                          {uploadProgress.speedBytesPerSecond
+                            && uploadProgress.remainingMs !== null
+                            && uploadProgress.remainingMs !== undefined && (
+                            <p>
+                              速度 {formatUploadSpeed(uploadProgress.speedBytesPerSecond)}
+                              {' · '}预计剩余 {formatUploadRemaining(uploadProgress.remainingMs)}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {(uploadProgress.phase === 'verifying' || uploadProgress.phase === 'committing') && (
+                        <div className="mt-2 text-xs tabular-nums text-[#245BDB]">
+                          {uploadProgress.totalBytes !== null ? (
+                            <p>
+                              服务器已接收 {formatByteSize(uploadProgress.confirmedBytes || uploadProgress.totalBytes)}
+                              {' / '}{formatByteSize(uploadProgress.totalBytes)}
+                            </p>
+                          ) : (
+                            <p>服务器正在处理本次提交，请保持页面打开</p>
+                          )}
+                          <p className="mt-1 flex items-center gap-1.5 font-medium">
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#3370FF]" aria-hidden="true" />
+                            {uploadProgress.phase === 'verifying' ? '等待文件校验结果' : '等待服务器保存回执'}
+                          </p>
+                        </div>
                       )}
                     </div>
                   )}
@@ -1626,7 +1868,11 @@ export function MyAssignmentsPage() {
                       className="flat-btn-primary flex-1 px-4"
                     >
                       {checkingReceipt && <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" aria-hidden="true" />}
-                      {checkingReceipt ? '正在读取回执…' : '重新读取回执'}
+                      {checkingReceipt
+                        ? '正在查询提交结果…'
+                        : uploadMode === 'resumable'
+                          ? '查询提交结果'
+                          : '重新读取回执'}
                     </button>
                     {canOverrideUncertain && (
                       <button
@@ -1666,13 +1912,25 @@ export function MyAssignmentsPage() {
                     </button>
                   )}
                   <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={requestCloseSubmission}
-                      className="flat-btn-secondary flex-1 px-4"
-                    >
-                      {submitting ? (uploadMode === 'resumable' ? '暂停上传' : '取消上传') : '取消'}
-                    </button>
+                    {submitting
+                      && uploadMode === 'resumable'
+                      && (uploadProgress?.phase === 'verifying' || uploadProgress?.phase === 'committing') ? (
+                      <button
+                        type="button"
+                        disabled
+                        className="flat-btn-secondary flex-1 px-4"
+                      >
+                        请在当前页面等待
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={requestCloseSubmission}
+                        className="flat-btn-secondary flex-1 px-4"
+                      >
+                        {submitting ? (uploadMode === 'resumable' ? '暂停上传' : '停止等待') : '取消'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -1693,7 +1951,15 @@ export function MyAssignmentsPage() {
                       {submitting ? (
                         <>
                           <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white" aria-hidden="true" />
-                          {uploadMode === 'resumable' ? '断点上传中…' : '提交中…'}
+                          {uploadProgress?.phase === 'preparing'
+                            ? '正在检查文件…'
+                            : uploadProgress?.phase === 'verifying'
+                              ? '正在校验…'
+                              : uploadProgress?.phase === 'committing'
+                                ? '正在保存…'
+                                : uploadMode === 'resumable'
+                                  ? '继续上传中…'
+                                  : '正在上传…'}
                         </>
                       ) : (
                         <>

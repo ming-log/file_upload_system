@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 import anyio
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -36,6 +36,7 @@ from app.api.serializers import serialize_submission
 from app.core.errors import ErrorCode
 from app.models import Submission
 from app.repository import Repository
+from app.services.assignment_lock import assignment_write_lock
 from app.services.resumable_upload_service import (
     ResumableError,
     ResumableFileInput,
@@ -188,6 +189,30 @@ def _assert_can_complete(
         repository, current, assignment_id
     )
     if to_naive_cn(received_at) > assignment.deadline:
+        raise http_exception_for(ErrorCode.DEADLINE_PASSED)
+    if repository.archive_exists_for_assignment(assignment.id):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_code": "ASSIGNMENT_ARCHIVE_LOCKED",
+                "message": "该作业已进入归档流程，不能继续提交",
+                "details": {},
+            },
+        )
+
+
+def _assert_recovered_submission_receipt(
+    repository: Repository,
+    current: CurrentUser,
+    assignment_id: str,
+    submitted_at: datetime,
+) -> None:
+    """Allow idempotent receipt recovery after the original transaction won."""
+
+    assignment, _course, _clazz = require_enrolled_assignment(
+        repository, current, assignment_id
+    )
+    if to_naive_cn(submitted_at) > assignment.deadline:
         raise http_exception_for(ErrorCode.DEADLINE_PASSED)
 
 
@@ -422,7 +447,9 @@ async def complete_resumable_upload(
                         }
                     },
                 )
-            _assert_can_complete(repository, current, assignment.id, submitted_at)
+            _assert_recovered_submission_receipt(
+                repository, current, assignment.id, submitted_at
+            )
             receipt = _payload_for_submission(recovered, str(session["operationId"]))
             try:
                 should_notify = service.mark_completed(upload_id, lease_token, receipt)
@@ -504,7 +531,18 @@ async def complete_resumable_upload(
         # 组装和上传可能耗时较长；持锁写入前再次校验班级归属与截止时间。
         _assert_can_complete(repository, current, assignment.id, submitted_at)
 
-        with repository.transaction():
+        with assignment_write_lock(repository, assignment.id) as locked_assignment:
+            if submitted_at > locked_assignment.deadline:
+                raise http_exception_for(ErrorCode.DEADLINE_PASSED)
+            if repository.archive_exists_for_assignment(assignment.id):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error_code": "ASSIGNMENT_ARCHIVE_LOCKED",
+                        "message": "该作业已进入归档流程，不能继续覆盖提交",
+                        "details": {},
+                    },
+                )
             existing = repository.get_submission_for(student.id, assignment.id)
             old_files = list(existing.files or []) if existing is not None else []
             submission = repository.upsert_submission(

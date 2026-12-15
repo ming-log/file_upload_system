@@ -118,6 +118,14 @@ export function formatDateTime(value?: string | null): string {
   return `${pad(p.year, 4)}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}:${pad(p.second)}`;
 }
 
+/** 显示为北京时间 `YYYY-MM-DD HH:MM`，用于归档权限等需精确到分钟的业务展示。 */
+export function formatDateTimeToMinute(value?: string | null): string {
+  const date = parseDateTime(value);
+  if (!date) return '—';
+  const p = toShanghaiParts(date);
+  return `${pad(p.year, 4)}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}`;
+}
+
 /** 显示为北京日期 `YYYY-MM-DD`。 */
 export function formatDate(value?: string | null): string {
   const date = parseDateTime(value);

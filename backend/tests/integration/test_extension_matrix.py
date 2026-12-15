@@ -78,10 +78,20 @@ ROUTE_CASES: tuple[RouteCase, ...] = (
     RouteCase("GET", "/classes/summary", STAFF),
     RouteCase("GET", "/assignments/summary", STAFF),
     RouteCase("GET", "/assignments/{assignment_id}/roster", STAFF),
+    RouteCase("GET", "/assignments/{assignment_id}/archive", BUSINESS),
+    RouteCase("GET", "/admin/archives", ADMIN),
+    RouteCase("GET", "/admin/archives/eligible", ADMIN),
+    RouteCase("POST", "/admin/assignments/{assignment_id}/archive", ADMIN),
+    RouteCase("POST", "/archives/{archive_id}/download-token", STAFF),
+    RouteCase("GET", "/archive-downloads/{token}", PUBLIC),
+    RouteCase("HEAD", "/archive-downloads/{token}", PUBLIC),
+    RouteCase("POST", "/admin/archives/{archive_id}/retry", ADMIN),
+    RouteCase("DELETE", "/admin/archives/{archive_id}", ADMIN),
     RouteCase("GET", "/users", ADMIN),
     RouteCase("POST", "/users", ADMIN),
     RouteCase("PUT", "/users/{user_id}", ADMIN),
     RouteCase("DELETE", "/users/{user_id}", ADMIN),
+    RouteCase("POST", "/users/{user_id}/reset-password", ADMIN),
     RouteCase("POST", "/users/batch", ADMIN),
     RouteCase("GET", "/classes", STAFF),
     RouteCase("POST", "/classes", STAFF),
@@ -92,6 +102,7 @@ ROUTE_CASES: tuple[RouteCase, ...] = (
     RouteCase("POST", "/classes/{class_id}/students", STAFF),
     RouteCase("PUT", "/students/{student_id}", STAFF),
     RouteCase("DELETE", "/students/{student_id}", STAFF),
+    RouteCase("POST", "/students/{student_id}/reset-password", STAFF),
     RouteCase("POST", "/classes/{class_id}/students/batch", STAFF),
     RouteCase("GET", "/courses", BUSINESS),
     RouteCase("POST", "/courses", STAFF),
@@ -104,6 +115,9 @@ ROUTE_CASES: tuple[RouteCase, ...] = (
     RouteCase("GET", "/submissions", BUSINESS),
     RouteCase("POST", "/assignments/{assignment_id}/submissions", STUDENT),
     RouteCase("GET", "/submissions/{submission_id}/file", BUSINESS),
+    RouteCase("POST", "/submissions/{submission_id}/file/download-token", BUSINESS),
+    RouteCase("GET", "/submission-downloads/{token}", PUBLIC),
+    RouteCase("HEAD", "/submission-downloads/{token}", PUBLIC),
     RouteCase("GET", "/courses/{course_id}/submissions/export", STAFF),
     RouteCase("GET", "/assignments/{assignment_id}/submissions/export", STAFF),
     RouteCase("POST", "/submissions/resumable", STUDENT),
@@ -356,6 +370,10 @@ def _path(template: str) -> str:
         path = path.replace(placeholder, replacement)
     if template == "/export-jobs/downloads/{token}":
         path = "/export-jobs/downloads/invalid-token"
+    if template == "/submission-downloads/{token}":
+        path = "/submission-downloads/invalid-token"
+    if template == "/archive-downloads/{token}":
+        path = "/archive-downloads/invalid-token"
     if template == "/submissions/{submission_id}/file":
         path += "?storageId=missing"
     return path
@@ -385,6 +403,10 @@ def _body(template: str) -> dict[str, Any] | None:
         return {}
     if template == "/submissions/resumable/{upload_id}/complete":
         return {"comment": ""}
+    if template == "/submissions/{submission_id}/file/download-token":
+        return {"storageId": "missing"}
+    if template.endswith("/reset-password"):
+        return {"newPassword": "new-password"}
     return None
 
 

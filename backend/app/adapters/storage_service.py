@@ -24,8 +24,20 @@ import tempfile
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import BinaryIO, Callable, Dict, Iterator, Optional, Protocol, TypeVar, runtime_checkable
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    ContextManager,
+    Dict,
+    Iterator,
+    Optional,
+    Protocol,
+    TypeVar,
+    runtime_checkable,
+)
 
 from app.core.errors import ErrorCode
 
@@ -34,6 +46,7 @@ __all__ = [
     "FakeStorageService",
     "LocalDiskStorageService",
     "MinioStorageService",
+    "ObjectWriter",
     "StorageResult",
     "StorageService",
 ]
@@ -103,6 +116,54 @@ class StorageResult:
         return cls(ok=False, storage_id=None, error_code=ErrorCode.STORAGE_FAILED)
 
 
+@dataclass
+class ObjectWriter:
+    """Small binary writer exposed by atomic streaming storage adapters.
+
+    ``storage_id`` is assigned only after the context manager successfully commits
+    the object.  A caller therefore cannot mistake a failed/cancelled upload for a
+    published archive package.
+    """
+
+    raw: BinaryIO
+    storage_id: Optional[str] = None
+    bytes_written: int = 0
+
+    def write(self, data: bytes) -> int:
+        written = self.raw.write(data)
+        if written:
+            self.bytes_written += int(written)
+        return int(written)
+
+    def tell(self) -> int:
+        tell = getattr(self.raw, "tell", None)
+        if callable(tell):
+            try:
+                return int(tell())
+            except Exception:
+                pass
+        return self.bytes_written
+
+    def flush(self) -> None:
+        flush = getattr(self.raw, "flush", None)
+        if callable(flush):
+            flush()
+
+    def seekable(self) -> bool:
+        checker = getattr(self.raw, "seekable", None)
+        return bool(checker()) if callable(checker) else False
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        seeker = getattr(self.raw, "seek", None)
+        if not callable(seeker):
+            raise OSError("stream is not seekable")
+        return int(seeker(offset, whence))
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self.raw, "closed", False))
+
+
 @runtime_checkable
 class StorageService(Protocol):
     """存储服务协议；历史实现只需实现 save/load/delete 即可继续工作。"""
@@ -129,6 +190,18 @@ class StorageService(Protocol):
     ) -> StorageResult: ...
 
     def open_stream(self, storage_id: str) -> Optional[BinaryIO]: ...
+
+    def object_size(self, storage_id: str) -> Optional[int]: ...
+
+    def available_bytes(self) -> Optional[int]: ...
+
+    def open_writer(
+        self,
+        object_name: str,
+        *,
+        prefix: Optional[str] = None,
+        content_type: str = "application/octet-stream",
+    ) -> ContextManager[ObjectWriter]: ...
 
 
 def _sanitize_segment(segment: str) -> str:
@@ -178,6 +251,69 @@ def _run_with_timeout(
     except Exception:
         cancel.set()
         return None, ErrorCode.STORAGE_FAILED
+
+
+class _PipeWriter:
+    """Writable end of an OS pipe consumed by the MinIO uploader thread."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: Optional[int] = fd
+
+    def write(self, data: bytes) -> int:
+        if self._fd is None:
+            raise ValueError("write to closed storage stream")
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(self._fd, view[total:])
+            if written <= 0:
+                raise OSError("storage stream write returned no progress")
+            total += written
+        return len(data)
+
+    def tell(self) -> int:
+        raise OSError("tell unavailable on streaming pipe")
+
+    def flush(self) -> None:
+        return None
+
+    def seekable(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    @property
+    def closed(self) -> bool:
+        return self._fd is None
+
+
+class _PipeReader:
+    def __init__(self, fd: int) -> None:
+        self._fd: Optional[int] = fd
+
+    def read(self, size: int = -1) -> bytes:
+        if self._fd is None:
+            return b""
+        try:
+            return os.read(self._fd, size)
+        except OSError:
+            return b""
+
+    def close(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 class _MinioResponseStream:
@@ -444,12 +580,113 @@ class MinioStorageService:
         finally:
             stream.close()
 
+    def object_size(
+        self, storage_id: str, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    ) -> Optional[int]:
+        """Read exact object length without downloading it."""
+
+        def stat_object(_cancel: threading.Event) -> int:
+            info = self._get_client().stat_object(self.bucket, storage_id)
+            size = getattr(info, "size", None)
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                raise ValueError("object stat returned invalid size")
+            return int(size)
+
+        result, error = _run_with_timeout(stat_object, timeout_seconds)
+        return result if error is None else None
+
     def delete(self, storage_id: str) -> bool:
         def remove(_cancel: threading.Event) -> None:
             self._get_client().remove_object(self.bucket, storage_id)
 
         _, error = _run_with_timeout(remove, DEFAULT_TIMEOUT_SECONDS)
         return error is None
+
+    def available_bytes(self) -> Optional[int]:
+        """MinIO 不暴露可靠的服务端剩余容量；容量上限由归档服务配置控制。"""
+
+        return None
+
+    @contextmanager
+    def open_writer(
+        self,
+        object_name: str,
+        *,
+        prefix: Optional[str] = None,
+        content_type: str = "application/octet-stream",
+    ) -> Iterator[ObjectWriter]:
+        """Stream an unknown-length object to staging, then atomically publish it.
+
+        A dedicated uploader consumes an OS pipe while the caller writes the ZIP.
+        Python therefore does not need a second complete local copy.  The object is
+        copied from the private staging key to the unique final key only after the
+        producer closes normally and MinIO completed the multipart upload.
+        """
+
+        final_key = _generate_object_key(object_name, prefix)
+        staging_key = f".staging/{uuid.uuid4().hex}"
+        read_fd, write_fd = os.pipe()
+        reader = _PipeReader(read_fd)
+        writer = ObjectWriter(_PipeWriter(write_fd))
+        upload_errors: list[BaseException] = []
+        upload_done = threading.Event()
+
+        def cleanup_key(key: str) -> None:
+            try:
+                self._remove_if_present(self._get_client(), key)
+            except Exception:
+                pass
+
+        def upload() -> None:
+            try:
+                client = self._get_client()
+                self._ensure_bucket(client)
+                client.put_object(
+                    self.bucket,
+                    staging_key,
+                    reader,
+                    length=-1,
+                    content_type=content_type or "application/octet-stream",
+                    part_size=8 * 1024 * 1024,
+                    num_parallel_uploads=1,
+                )
+            except BaseException as exc:  # surfaced after producer closes
+                upload_errors.append(exc)
+            finally:
+                reader.close()
+                upload_done.set()
+
+        thread = threading.Thread(
+            target=upload,
+            name="minio-stream-upload",
+            daemon=True,
+        )
+        thread.start()
+        try:
+            yield writer
+        except BaseException:
+            writer.raw.close()
+            upload_done.wait(timeout=max(1.0, self.network_timeout * 6))
+            cleanup_key(staging_key)
+            raise
+        else:
+            writer.raw.close()
+            upload_done.wait(timeout=max(1.0, self.network_timeout * 6))
+            if upload_errors:
+                cleanup_key(staging_key)
+                raise OSError("MinIO 流式归档上传失败") from upload_errors[0]
+            if not upload_done.is_set():
+                cleanup_key(staging_key)
+                raise TimeoutError("MinIO 流式归档上传超时")
+            try:
+                client = self._get_client()
+                self._copy_to_final(client, staging_key, final_key)
+                writer.storage_id = final_key
+            except BaseException:
+                cleanup_key(final_key)
+                raise
+            finally:
+                cleanup_key(staging_key)
 
 
 class FakeStorageService:
@@ -507,6 +744,10 @@ class FakeStorageService:
         data = self.objects.get(storage_id)
         return io.BytesIO(data) if data is not None else None
 
+    def object_size(self, storage_id: str) -> Optional[int]:
+        data = self.objects.get(storage_id)
+        return len(data) if data is not None else None
+
     def iter_file(self, storage_id: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
         stream = self.open_stream(storage_id)
         if stream is None:
@@ -525,6 +766,28 @@ class FakeStorageService:
             return True
         self.objects.pop(storage_id)
         return True
+
+    def available_bytes(self) -> Optional[int]:
+        return None
+
+    @contextmanager
+    def open_writer(
+        self,
+        object_name: str,
+        *,
+        prefix: Optional[str] = None,
+        content_type: str = "application/octet-stream",
+    ) -> Iterator[ObjectWriter]:
+        del content_type
+        buffer = io.BytesIO()
+        writer = ObjectWriter(buffer)
+        yield writer
+        storage_id = _generate_object_key(object_name, prefix)
+        while storage_id in self.objects:
+            storage_id = _generate_object_key(object_name, prefix)
+        data = buffer.getvalue()
+        self.objects[storage_id] = data
+        writer.storage_id = storage_id
 
 
 class LocalDiskStorageService:
@@ -649,6 +912,13 @@ class LocalDiskStorageService:
         finally:
             stream.close()
 
+    def object_size(self, storage_id: str) -> Optional[int]:
+        try:
+            size = os.path.getsize(self.path_for(storage_id))
+            return int(size) if size >= 0 else None
+        except OSError:
+            return None
+
     def delete(self, storage_id: str) -> bool:
         path = self.path_for(storage_id)
         try:
@@ -657,3 +927,55 @@ class LocalDiskStorageService:
             return True
         except OSError:
             return False
+
+    def available_bytes(self) -> Optional[int]:
+        """返回本地存储所在文件系统的剩余字节数，用于归档峰值容量检查。"""
+
+        try:
+            return int(shutil.disk_usage(self.base_dir).free)
+        except OSError:
+            return None
+
+    @contextmanager
+    def open_writer(
+        self,
+        object_name: str,
+        *,
+        prefix: Optional[str] = None,
+        content_type: str = "application/octet-stream",
+    ) -> Iterator[ObjectWriter]:
+        del content_type
+        storage_id = _generate_object_key(object_name, prefix)
+        destination = self.path_for(storage_id)
+        directory = os.path.dirname(destination)
+        os.makedirs(directory, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(
+            prefix=".upload-",
+            suffix=".tmp",
+            dir=directory,
+        )
+        raw = os.fdopen(fd, "w+b")
+        writer = ObjectWriter(raw)
+        committed = False
+        try:
+            yield writer
+            raw.flush()
+            os.fsync(raw.fileno())
+            os.replace(temporary, destination)
+            committed = True
+            try:
+                directory_fd = os.open(directory, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            except OSError:
+                pass
+            writer.storage_id = storage_id
+        finally:
+            try:
+                raw.close()
+            except Exception:
+                pass
+            if not committed:
+                _remove_file_quietly(temporary)

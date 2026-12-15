@@ -20,14 +20,35 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
 from app.core.clock import now_cn_naive
 from app.db import Base
 
-__all__ = ["User", "Class", "Course", "Assignment", "Submission"]
+__all__ = [
+    "User",
+    "Class",
+    "Course",
+    "Assignment",
+    "Submission",
+    "SubmissionDownloadToken",
+    "AssignmentArchive",
+    "ArchiveCleanupItem",
+    "ArchiveDownloadToken",
+    "ArchiveWorkerState",
+]
 
 
 class User(Base):
@@ -163,6 +184,251 @@ class Assignment(Base):
 
     def __repr__(self) -> str:  # pragma: no cover - 调试辅助
         return f"<Assignment id={self.id!r} title={self.title!r} course_id={self.course_id!r}>"
+
+
+class SubmissionDownloadToken(Base):
+    """一次性、短时的单个作业附件下载凭据。
+
+    只保存随机凭据的 SHA-256 摘要，不保存原始 URL/token。``auth_snapshot`` 绑定签发
+    用户、服务端会话以及签发时的当前凭据指纹，兑换时必须重新计算并恒时比较。
+    """
+
+    __tablename__ = "submission_download_tokens"
+    __table_args__ = (
+        Index("ix_submission_download_tokens_expires_at", "expires_at"),
+    )
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    auth_snapshot: Mapped[str] = mapped_column(String(64), nullable=False)
+    submission_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False
+    )
+    storage_id: Mapped[str] = mapped_column(String(1024), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class AssignmentArchive(Base):
+    """作业截止后生成的正式归档包。
+
+    一个作业最多保留一条归档记录；即使管理员已经彻底删除归档包，该行仍作为墓碑
+    保留，``status='deleted'`` 且 ``deleted_at``/``deleted_by`` 可审计。只要
+    ``archived_at`` 非空，就表示该归档曾完整发布；构建中的候选包只记录在
+    ``candidate_storage_id``，下载与清理只能使用 ``storage_id``。
+    """
+
+    __tablename__ = "assignment_archives"
+    __table_args__ = (
+        UniqueConstraint(
+            "assignment_id", name="uq_assignment_archives_assignment_id"
+        ),
+        Index("ix_assignment_archives_status_lease", "status", "lease_expires_at"),
+        Index(
+            "ix_assignment_archives_cleanup",
+            "status",
+            "cleanup_status",
+            "cleanup_next_attempt_at",
+        ),
+        Index(
+            "ix_assignment_archives_reminder",
+            "status",
+            "teacher_expires_at",
+            "reminder_sent_at",
+        ),
+        Index("ix_assignment_archives_deletion", "status", "deletion_lease_expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    assignment_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("assignments.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    course_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    teacher_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    assignment_title: Mapped[str] = mapped_column(String(100), nullable=False)
+    course_name: Mapped[str] = mapped_column(String(50), nullable=False)
+    teacher_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_id: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    archive_size: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    original_size: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    file_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    teacher_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    cleanup_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending"
+    )
+    reminder_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    deleted_by: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    snapshot_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_cn_naive
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_cn_naive, onupdate=now_cn_naive
+    )
+
+    # ---- 后台打包领取、心跳与崩溃恢复 ----
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    attempt_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    candidate_storage_id: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    manifest_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    snapshot_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    claim_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    heartbeat_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    # ---- 逐文件清理（真实进度与共享引用跳过原因） ----
+    cleanup_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cleanup_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cleanup_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    cleanup_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    cleanup_completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    cleanup_worker_id: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    cleanup_claim_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    cleanup_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    cleanup_next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    cleanup_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # ---- T+144h 提醒去重与退避 ----
+    reminder_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reminder_next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    reminder_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reminder_teacher_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    reminder_claim_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    reminder_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    admin_notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+    # ---- 管理员彻底删除领取与审计 ----
+    deletion_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    deletion_worker_id: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    deletion_claim_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    deletion_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    deletion_next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    deletion_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    deleted_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    released_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    delete_summary_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class ArchiveCleanupItem(Base):
+    """归档发布后待清理的一个原始存储对象。"""
+
+    __tablename__ = "archive_cleanup_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "archive_id", "storage_id", name="uq_archive_cleanup_archive_storage"
+        ),
+        Index(
+            "ix_archive_cleanup_status_next",
+            "archive_id",
+            "status",
+            "next_attempt_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    archive_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("assignment_archives.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    storage_id: Mapped[str] = mapped_column(String(1024), nullable=False)
+    filename: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    expected_size: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    skip_reason: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_cn_naive
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_cn_naive, onupdate=now_cn_naive
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class ArchiveDownloadToken(Base):
+    """归档 ZIP 的一次性短时下载凭据与在途流租约。"""
+
+    __tablename__ = "archive_download_tokens"
+    __table_args__ = (
+        Index("ix_archive_download_tokens_archive", "archive_id"),
+        Index("ix_archive_download_tokens_expires", "expires_at"),
+        Index("ix_archive_download_tokens_lease", "lease_expires_at"),
+    )
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    archive_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("assignment_archives.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    owner_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # B 在开始流式响应时写入 started_at 与 lease_expires_at；响应结束写 completed_at。
+    # 删除 worker 只等待仍有未完成流租约的已使用凭据。
+    auth_snapshot: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+
+
+class ArchiveWorkerState(Base):
+    """归档自动扫描的首次启用时间与全局单打包租约。"""
+
+    __tablename__ = "assignment_archive_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    first_enabled_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_scan_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    builder_owner: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    builder_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_cn_naive
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=now_cn_naive, onupdate=now_cn_naive
+    )
 
 
 class Submission(Base):

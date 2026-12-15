@@ -11,6 +11,7 @@ import { PageTransition } from './components/ui/motion-primitives';
 
 const Layout = lazy(() => import('./components/Layout').then(module => ({ default: module.Layout })));
 const UsersPage = lazy(() => import('./components/admin/UsersPage').then(module => ({ default: module.UsersPage })));
+const ArchivesPage = lazy(() => import('./components/admin/ArchivesPage').then(module => ({ default: module.ArchivesPage })));
 const ClassesPage = lazy(() => import('./components/teacher/ClassesPage').then(module => ({ default: module.ClassesPage })));
 const ClassDetailPage = lazy(() => import('./components/teacher/ClassDetailPage').then(module => ({ default: module.ClassDetailPage })));
 const CoursesPage = lazy(() => import('./components/teacher/CoursesPage').then(module => ({ default: module.CoursesPage })));
@@ -184,6 +185,14 @@ class PageErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
   }
 }
 
+function AdminOnly({ children }: { children: ReactNode }) {
+  const { currentUser } = useApp();
+  if (currentUser?.role !== 'admin') {
+    return <Navigate to={currentUser ? homePath(currentUser.role) : '/login'} replace />;
+  }
+  return <>{children}</>;
+}
+
 function AppRoutes() {
   const { currentUser } = useApp();
   const { pathname } = useLocation();
@@ -196,6 +205,7 @@ function AppRoutes() {
           <PageTransition transitionKey={pathname.split('/')[1] || 'home'}>
             <Routes>
               <Route path="/users" element={<UsersPage />} />
+              <Route path="/archives" element={<AdminOnly><ArchivesPage /></AdminOnly>} />
               <Route path="/classes" element={<ClassesPage />} />
               <Route path="/classes/:classId" element={<ClassDetailPage />} />
               <Route path="/courses" element={<CoursesPage />} />

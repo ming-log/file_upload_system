@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Optional
@@ -33,7 +33,14 @@ from app.db_constraints import (
     normalize_school_key,
     raise_if_constraint_conflict,
 )
-from app.models import Assignment, Class, Course, Submission, User
+from app.models import (
+    Assignment,
+    AssignmentArchive,
+    Class,
+    Course,
+    Submission,
+    User,
+)
 
 __all__ = ["Repository", "new_id"]
 
@@ -313,6 +320,177 @@ class Repository:
         )
         return self._session.scalar(stmt)
 
+    def get_archive(self, archive_id: str) -> Optional[AssignmentArchive]:
+        return self._session.get(AssignmentArchive, archive_id)
+
+    def get_archive_by_assignment(
+        self, assignment_id: str
+    ) -> Optional[AssignmentArchive]:
+        return self._session.scalar(
+            select(AssignmentArchive)
+            .where(AssignmentArchive.assignment_id == assignment_id)
+            .limit(1)
+        )
+
+    def published_archive_for_assignment(
+        self, assignment_id: str
+    ) -> Optional[AssignmentArchive]:
+        return self._session.scalar(
+            select(AssignmentArchive)
+            .where(
+                AssignmentArchive.assignment_id == assignment_id,
+                AssignmentArchive.archived_at.is_not(None),
+            )
+            .limit(1)
+        )
+
+    def archive_exists_for_assignment(self, assignment_id: str) -> bool:
+        return (
+            self._session.scalar(
+                select(AssignmentArchive.id)
+                .where(AssignmentArchive.assignment_id == assignment_id)
+                .limit(1)
+            )
+            is not None
+        )
+
+    def archive_exists_for_course(self, course_id: str) -> bool:
+        return (
+            self._session.scalar(
+                select(AssignmentArchive.id)
+                .where(AssignmentArchive.course_id == course_id)
+                .limit(1)
+            )
+            is not None
+        )
+
+    def archive_exists_for_class(self, class_id: str) -> bool:
+        return (
+            self._session.scalar(
+                select(AssignmentArchive.id)
+                .join(Assignment, Assignment.id == AssignmentArchive.assignment_id)
+                .join(Course, Course.id == Assignment.course_id)
+                .where(Course.class_id == class_id)
+                .limit(1)
+            )
+            is not None
+        )
+
+    def list_published_archives_for_course(
+        self, course_id: str
+    ) -> list[AssignmentArchive]:
+        return list(
+            self._session.scalars(
+                select(AssignmentArchive)
+                .where(
+                    AssignmentArchive.course_id == course_id,
+                    AssignmentArchive.archived_at.is_not(None),
+                )
+                .order_by(AssignmentArchive.archived_at, AssignmentArchive.id)
+            ).all()
+        )
+
+    def list_archives(
+        self,
+        *,
+        page: int,
+        page_size: int,
+        query: str = "",
+        status: Optional[str] = None,
+    ) -> tuple[list[AssignmentArchive], int]:
+        conditions = []
+        normalized_query = query.strip()
+        if normalized_query:
+            pattern = f"%{normalized_query.lower()}%"
+            conditions.append(
+                or_(
+                    func.lower(AssignmentArchive.assignment_title).like(pattern),
+                    func.lower(AssignmentArchive.course_name).like(pattern),
+                    func.lower(AssignmentArchive.teacher_name).like(pattern),
+                    func.lower(AssignmentArchive.filename).like(pattern),
+                    func.lower(AssignmentArchive.id).like(pattern),
+                    func.lower(AssignmentArchive.assignment_id).like(pattern),
+                )
+            )
+        if status:
+            conditions.append(AssignmentArchive.status == status)
+        total = int(
+            self._session.scalar(
+                select(func.count(AssignmentArchive.id)).where(*conditions)
+            )
+            or 0
+        )
+        items = list(
+            self._session.scalars(
+                select(AssignmentArchive)
+                .where(*conditions)
+                .order_by(
+                    AssignmentArchive.created_at.desc(),
+                    AssignmentArchive.id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).all()
+        )
+        return items, total
+
+    def list_archive_eligible_assignments(
+        self, *, now: datetime
+    ) -> list[tuple[Assignment, Course]]:
+        archived_exists = (
+            select(AssignmentArchive.id)
+            .where(AssignmentArchive.assignment_id == Assignment.id)
+            .exists()
+        )
+        rows = self._session.execute(
+            select(Assignment, Course)
+            .join(Course, Course.id == Assignment.course_id)
+            .where(Assignment.deadline <= now, ~archived_exists)
+            .order_by(Assignment.deadline.desc(), Assignment.id.desc())
+        ).all()
+        return [(assignment, course) for assignment, course in rows]
+
+    def create_archive(
+        self,
+        *,
+        assignment: Assignment,
+        course: Course,
+        snapshot_json: str,
+        created_at: datetime,
+        id: Optional[str] = None,
+    ) -> AssignmentArchive:
+        teacher = self.get_user(course.teacher_id)
+        archive = AssignmentArchive(
+            id=id or new_id(),
+            assignment_id=assignment.id,
+            course_id=course.id,
+            teacher_id=course.teacher_id,
+            status="queued",
+            progress=0,
+            assignment_title=assignment.title,
+            course_name=course.name,
+            teacher_name=(teacher.name or teacher.account) if teacher is not None else "",
+            storage_id=None,
+            filename=None,
+            sha256=None,
+            archive_size=None,
+            original_size=0,
+            file_count=0,
+            archived_at=None,
+            teacher_expires_at=None,
+            cleanup_status="pending",
+            reminder_sent_at=None,
+            error_message=None,
+            deleted_at=None,
+            deleted_by=None,
+            snapshot_json=snapshot_json,
+            created_at=created_at,
+            updated_at=created_at,
+        )
+        self._session.add(archive)
+        self._session.flush()
+        return archive
+
     # ------------------------------------------------------------------ #
     # 查询：列表                                                          #
     # ------------------------------------------------------------------ #
@@ -341,11 +519,27 @@ class Repository:
             stmt = stmt.where(User.id == student_id)
         return list(self._session.scalars(stmt.order_by(User.created_at, User.id)).all())
 
+    def teacher_names_by_id(self, teacher_ids: Iterable[str]) -> dict[str, str]:
+        ids = {str(item) for item in teacher_ids if item}
+        if not ids:
+            return {}
+        rows = self._session.execute(
+            select(User.id, User.name, User.account).where(User.id.in_(ids))
+        ).all()
+        return {
+            str(uid): str(name or account or "")
+            for uid, name, account in rows
+        }
+
     def list_classes(self, *, teacher_id: Optional[str] = None) -> list[Class]:
         stmt = select(Class)
         if teacher_id is not None:
             stmt = stmt.where(Class.teacher_id == teacher_id)
-        return list(self._session.scalars(stmt.order_by(Class.created_at, Class.id)).all())
+        return list(
+            self._session.scalars(
+                stmt.order_by(Class.created_at.desc(), Class.id.desc())
+            ).all()
+        )
 
     def list_courses(
         self,
@@ -361,7 +555,11 @@ class Repository:
             )
         if class_id is not None:
             stmt = stmt.where(Course.class_id == class_id)
-        return list(self._session.scalars(stmt.order_by(Course.created_at, Course.id)).all())
+        return list(
+            self._session.scalars(
+                stmt.order_by(Course.created_at.desc(), Course.id.desc())
+            ).all()
+        )
 
     def list_assignments(
         self,
@@ -384,7 +582,7 @@ class Repository:
             )
         return list(
             self._session.scalars(
-                stmt.order_by(Assignment.created_at, Assignment.id)
+                stmt.order_by(Assignment.created_at.desc(), Assignment.id.desc())
             ).all()
         )
 

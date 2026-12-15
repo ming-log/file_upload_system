@@ -41,6 +41,7 @@ backend/
 - `/export-jobs` 默认单机由 Web 内有界线程池消费；多实例使用 `python -m app.export_worker`。任务使用数据库租约和 `claim_token` 原子领取，成品保存在共享 `EXPORT_JOB_DIR`。
 - 原有同步 ZIP 下载保留。新异步下载使用短时一次性 URL；数据库和响应不暴露内部路径或对象存储凭据。
 - `python -m app.maintenance` 默认只读盘点；实际删除必须同时传 `--execute --confirm-delete`。
+- 作业截止后的自动归档由 `app.archive_worker` 负责：首次启用时间、单打包租约、稳定快照、T+168h 权限、T+144h 提醒、逐文件安全清理和管理员删除墓碑均持久化。开关默认关闭；接口、灰度步骤与风险见 [assignment-archive-core.md](../docs/assignment-archive-core.md)。
 
 ## 开发启动
 
@@ -101,8 +102,10 @@ python -m uvicorn app.main:app --reload --port 8000
 | 存储 | `STORAGE_BACKEND`、`STORAGE_DIR`、`STORAGE_TIMEOUT_SECONDS`、`STORAGE_IO_CONCURRENCY` |
 | 上传 | `SUBMISSION_MAX_FILES`、`SUBMISSION_MAX_TOTAL_MB`、`SUBMISSION_MAX_REQUEST_MB`、`SUBMISSION_CHUNK_SIZE_MB`、`SUBMISSION_COMMENT_MAX_CHARS` |
 | 断点续传 | `UPLOAD_TEMP_DIR`、`SUBMISSION_RESUME_CHUNK_MB`、`SUBMISSION_RESUME_MAX_CHUNKS`、`SUBMISSION_RESUME_TTL_SECONDS` |
+| 附件下载 | `SUBMISSION_DOWNLOAD_TOKEN_SECONDS` |
 | 导出 | `EXPORT_TEMP_DIR`、`EXPORT_JOB_DIR`、`EXPORT_MAX_MB`、`EXPORT_TIMEOUT_SECONDS`、`EXPORT_CHUNK_SIZE_MB`、`EXPORT_JOB_*` |
 | 维护 | `MAINTENANCE_STATE_DIR`、`MAINTENANCE_ORPHAN_RETENTION_SECONDS`、`MAINTENANCE_TASK_MAX_ATTEMPTS`、`MAINTENANCE_TASK_LEASE_SECONDS` |
+| 归档 | `ASSIGNMENT_ARCHIVE_ENABLED`、`ASSIGNMENT_ARCHIVE_CLEANUP_ENABLED`、`ASSIGNMENT_ARCHIVE_REMINDER_ENABLED`、`ASSIGNMENT_ARCHIVE_*` |
 | MinIO | `MINIO_ENDPOINT`、`MINIO_REGION`、`MINIO_ACCESS_KEY`、`MINIO_SECRET_KEY`、`MINIO_BUCKET`、`MINIO_SECURE`、`MINIO_NETWORK_TIMEOUT_SECONDS` |
 | SMTP | `SMTP_HOST`、`SMTP_PORT`、`SMTP_USERNAME`、`SMTP_PASSWORD`、`SMTP_FROM`、`SMTP_TLS`、`SMTP_ALLOW_INVALID_CERTS`、`SMTP_PROXY` |
 
@@ -112,8 +115,8 @@ python -m uvicorn app.main:app --reload --port 8000
 
 - SQLite 是默认后端；PostgreSQL 使用 `postgresql+psycopg://`。
 - `create_all()` 只在数据库完全没有表时初始化新库。已有库的导入/启动不补列、不建索引、不清理数据。
-- 已有库的身份键和查询索引使用显式 `python -m app.migrate_database upgrade --database-url ...`。先备份、停写并在副本演练。
-- 新库可自动建立核心表和身份键扩展表；认证/导出扩展表按首次功能使用惰性创建。
+- 已有库的身份键、查询索引和短时附件下载凭据表使用显式 `python -m app.migrate_database upgrade --database-url ...`。先备份、停写并在副本演练。
+- 新库可自动建立核心表、身份键扩展表和短时附件下载凭据表；认证/导出扩展表按首次功能使用惰性创建。
 - 离线 SQLite 复制到全新 PostgreSQL、密码迁移和回滚步骤见 [升级指南](../docs/upgrade-guide.md)。
 
 ## 隔离测试

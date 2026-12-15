@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterable, Sequence
 
 from app.adapters.storage_service import StorageService
+from app.core.clock import now_cn_naive
 from app.core.errors import ErrorCode
 from app.models import Assignment, Class, Course, Submission, User
 from app.repository import Repository
@@ -202,6 +203,31 @@ class SubmissionExportService:
         submissions_by_assignment: dict[str, list[Submission]] = {}
         for submission in submissions:
             submissions_by_assignment.setdefault(submission.assignment_id, []).append(submission)
+        published_archives = repository.list_published_archives_for_course(course.id)
+        archived_assignment_ids = {
+            archive.assignment_id for archive in published_archives
+        }
+        export_cutoff = now_cn_naive()
+        archived_items = [
+            {
+                "assignmentId": archive.assignment_id,
+                "assignmentTitle": archive.assignment_title,
+                "archiveId": archive.id,
+                "status": archive.status,
+                "archivedAt": (
+                    archive.archived_at.isoformat(timespec="seconds")
+                    if archive.archived_at is not None
+                    else None
+                ),
+                "teacherExpiresAt": (
+                    archive.teacher_expires_at.isoformat(timespec="seconds")
+                    if archive.teacher_expires_at is not None
+                    else None
+                ),
+                "archiveApi": f"/api/assignments/{archive.assignment_id}/archive",
+            }
+            for archive in published_archives
+        ]
 
         root = _safe_segment(course.name, "课程")
         csv_rows: list[list[object]] = []
@@ -220,6 +246,11 @@ class SubmissionExportService:
 
         def attachment_steps() -> Iterable[tuple[Assignment, Submission, dict[str, Any]]]:
             for assignment in assignments:
+                if (
+                    assignment.id in archived_assignment_ids
+                    or assignment.deadline <= export_cutoff
+                ):
+                    continue
                 for submission in submissions_by_assignment.get(assignment.id, []):
                     for meta in submission.files or []:
                         yield assignment, submission, meta
@@ -242,6 +273,7 @@ class SubmissionExportService:
             assignment_steps=attachment_steps(),
             students_by_id=students_by_id,
             standalone_assignment=None,
+            archived_items=archived_items,
         )
 
     def build_assignment(
@@ -252,6 +284,14 @@ class SubmissionExportService:
         course: Course,
         clazz: Class | None,
     ) -> ExportArtifact:
+        if (
+            repository.published_archive_for_assignment(assignment.id) is not None
+            or assignment.deadline <= now_cn_naive()
+        ):
+            raise ExportBuildError(
+                ErrorCode.FORBIDDEN,
+                "作业已截止或已归档，旧附件导出入口已关闭，请下载正式归档包",
+            )
         students = (
             repository.list_students(class_id=clazz.id)
             if clazz is not None
@@ -452,6 +492,7 @@ class SubmissionExportService:
         assignment_steps: Iterable[tuple[Assignment, Submission, dict[str, Any]]],
         students_by_id: dict[str, User],
         standalone_assignment: Assignment | None,
+        archived_items: Sequence[dict[str, Any]] = (),
     ) -> ExportArtifact:
         archive_path, archive_file = self._new_archive()
         self._missing = []
@@ -626,6 +667,25 @@ class SubmissionExportService:
                         hashlib.sha256(missing_bytes).hexdigest(),
                         kind="missing_manifest",
                     )
+
+                    if archived_items:
+                        archived_path = _unique_member(
+                            [root, "已归档作业.json"], used_paths
+                        )
+                        archived_bytes = self._json_bytes(
+                            {
+                                "count": len(archived_items),
+                                "items": list(archived_items),
+                            }
+                        )
+                        zf.writestr(archived_path, archived_bytes)
+                        self._append_manifest_entry(
+                            manifest,
+                            archived_path,
+                            len(archived_bytes),
+                            hashlib.sha256(archived_bytes).hexdigest(),
+                            kind="archived_assignments",
+                        )
 
                     manifest_path = _unique_member([root, "manifest.json"], used_paths)
                     zf.writestr(manifest_path, self._json_bytes(manifest))

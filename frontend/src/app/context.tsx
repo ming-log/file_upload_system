@@ -110,6 +110,7 @@ function initialPageFor(user: AuthUser | null): Page {
 function pageFromPath(pathname: string): Page | null {
   if (pathname === '/login') return 'login';
   if (pathname === '/users') return 'users';
+  if (pathname === '/archives') return 'archives';
   if (pathname === '/classes') return 'classes';
   if (/^\/classes\/[^/]+\/?$/.test(pathname)) return 'class-detail';
   if (pathname === '/courses') return 'courses';
@@ -140,6 +141,7 @@ function assignmentIdFromRoute(pathname: string, search: string): string | null 
 function pagePath(page: Page, opts?: { classId?: string; assignmentId?: string }): string {
   switch (page) {
     case 'users': return '/users';
+    case 'archives': return '/archives';
     case 'classes': return '/classes';
     case 'class-detail':
       return opts?.classId ? `/classes/${encodeURIComponent(opts.classId)}` : '/classes';
@@ -158,7 +160,7 @@ function pagePath(page: Page, opts?: { classId?: string; assignmentId?: string }
 function canAccessPage(user: AuthUser, page: Page): boolean {
   if (page === 'profile') return true;
   if (user.role === 'admin') {
-    return page === 'users' || page === 'classes' || page === 'class-detail'
+    return page === 'users' || page === 'archives' || page === 'classes' || page === 'class-detail'
       || page === 'courses' || page === 'assignments';
   }
   if (user.role === 'teacher') {
@@ -170,6 +172,7 @@ function canAccessPage(user: AuthUser, page: Page): boolean {
 function resourcesForPage(page: Page, classId?: string | null): ResourceRequest[] {
   switch (page) {
     case 'users': return [{ key: 'users' }];
+    case 'archives': return [];
     case 'classes': return [{ key: 'classes' }];
     case 'class-detail':
       return classId ? [{ key: 'classes' }, { key: 'students', classId }] : [{ key: 'classes' }];

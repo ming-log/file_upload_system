@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -22,8 +22,7 @@ import { motion } from 'motion/react';
 import { useApp } from '../../context';
 import {
   ApiError,
-  apiErrorFromResponse,
-  getAuthHeaders,
+  archivesApi,
   isAuthExpiredError,
   overviewApi,
   submissionsApi,
@@ -33,14 +32,29 @@ import {
   formatDateTime,
   getCurrentTimeMs,
   parseDateTime,
-  syncServerTime,
   toDatetimeLocalValue,
 } from '../../datetime';
+import {
+  ARCHIVE_DOWNLOAD_FAILURE_MESSAGE,
+  ARCHIVE_DOWNLOAD_STARTED_MESSAGE,
+  SUBMISSION_DOWNLOAD_FAILURE_MESSAGE,
+  SUBMISSION_DOWNLOAD_STARTED_MESSAGE,
+  startArchiveDownload,
+  startSubmissionDownload,
+} from '../../nativeDownload';
 import type {
-  Assignment, AssignmentRosterResponse, Submission, SubmittedFile,
+  Assignment, AssignmentArchive, AssignmentRosterResponse, Submission, SubmittedFile,
 } from '../../types';
 import { FILE_TYPE_OPTIONS } from '../../types';
 import { ExportJobsDialog } from './ExportJobsDialog';
+import { AssignmentArchivePanel } from '../archive/AssignmentArchivePanel';
+import { useAssignmentArchives } from '../archive/useAssignmentArchives';
+import {
+  archiveHidesOriginalAttachments,
+  archiveLocksAssignmentEditing,
+  archiveStatusLabel,
+  canDownloadArchive,
+} from '../archive/archive';
 import { LiveStatusDot, SPRING_SNAPPY } from '../ui/motion-primitives';
 import {
   matchesAssignmentSearch,
@@ -166,11 +180,12 @@ export function AssignmentsPage() {
   } = useApp();
   const nowMs = useCurrentTime();
 
+  const isAdmin = currentUser?.role === 'admin';
   const myCourses = useMemo(() => (
-    currentUser?.role === 'admin'
+    isAdmin
       ? courses
       : courses.filter(course => course.teacherId === currentUser?.id)
-  ), [courses, currentUser?.id, currentUser?.role]);
+  ), [courses, currentUser?.id, isAdmin]);
   const myAssignments = useMemo(
     () => assignments.filter(assignment => myCourses.some(course => course.id === assignment.courseId)),
     [assignments, myCourses],
@@ -194,7 +209,8 @@ export function AssignmentsPage() {
   const [rosterRetry, setRosterRetry] = useState(0);
   const [exportScope, setExportScope] = useState<{ type: 'assignment' | 'course'; id: string; name: string } | null>(null);
   const [exportingMissing, setExportingMissing] = useState(false);
-  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [downloadingKeys, setDownloadingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [downloadingArchiveIds, setDownloadingArchiveIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pageNotice, setPageNotice] = useState('');
   const [rosterNotice, setRosterNotice] = useState('');
 
@@ -203,26 +219,58 @@ export function AssignmentsPage() {
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
   const rosterAbortRef = useRef<AbortController | null>(null);
   const rosterRequestIdRef = useRef(0);
+  const downloadLocksRef = useRef(new Set<string>());
+  const archiveDownloadLocksRef = useRef(new Set<string>());
 
   const getCourseName = (courseId: string) =>
-    assignments.find(item => item.id === courseId)?.courseName
+    assignments.find(item => item.courseId === courseId)?.courseName
     || courses.find(course => course.id === courseId)?.name
     || '未知课程';
 
-  const filteredAssignments = useMemo(() => myAssignments.filter(assignment =>
-    matchesAssignmentSearch({
+  const getCreatorName = (assignment: Assignment) =>
+    assignment.teacherName
+    || courses.find(course => course.id === assignment.courseId)?.teacherName
+    || '未知';
+
+  const filteredAssignments = useMemo(() => myAssignments.filter(assignment => {
+    if (matchesAssignmentSearch({
       title: assignment.title,
       courseName: getCourseName(assignment.courseId),
-    }, search),
-  ), [myAssignments, search, courses, assignments]);
+    }, search)) {
+      return true;
+    }
+    if (isAdmin && search.trim()) {
+      return getCreatorName(assignment).toLowerCase().includes(search.trim().toLowerCase());
+    }
+    return false;
+  }), [myAssignments, search, courses, assignments, isAdmin]);
+
+  const archiveTargets = useMemo(() => myAssignments
+    .filter(assignment => {
+      const deadlineMs = parseDateTime(assignment.deadline)?.getTime();
+      return deadlineMs !== undefined && deadlineMs !== null && deadlineMs <= nowMs;
+    })
+    .map(assignment => ({ id: assignment.id, deadline: assignment.deadline })), [myAssignments, nowMs]);
+  const archiveState = useAssignmentArchives(archiveTargets, {
+    enabled: !!currentUser && !!currentUser.role,
+  });
+  const archiveTargetIds = useMemo(
+    () => new Set(archiveTargets.map(target => target.id)),
+    [archiveTargets],
+  );
 
   const selectedAssignment = assignments.find(assignment => assignment.id === selectedAssignmentId)
     || (rosterData?.assignment.id === selectedAssignmentId ? rosterData.assignment : null);
+  const selectedArchive = selectedAssignmentId
+    ? archiveState.archives[selectedAssignmentId]
+    : undefined;
+  const selectedArchiveBlocked = archiveHidesOriginalAttachments(selectedArchive);
   const rosterSummary = rosterData?.summary || { studentCount: 0, submittedCount: 0, missingCount: 0 };
   const rosterItems = rosterData?.items || [];
   const rosterPagination = rosterData?.pagination || null;
 
   const selectedDeleteAssignment = assignments.find(assignment => assignment.id === deleteConfirm) || null;
+  const selectedDeleteArchive = deleteConfirm ? archiveState.archives[deleteConfirm] : undefined;
   const editingAssignment = editingId ? assignments.find(assignment => assignment.id === editingId) : null;
 
   useEffect(() => {
@@ -278,25 +326,80 @@ export function AssignmentsPage() {
 
   const downloadFile = async (submissionId: string, file: SubmittedFile, studentName: string) => {
     if (!file.storageId) return;
+    if (selectedArchiveBlocked) {
+      setRosterNotice('作业已正式归档，原单附件下载入口已关闭；请使用归档 ZIP。');
+      return;
+    }
     const key = `${submissionId}:${file.storageId}`;
-    setDownloadingKey(key);
+    if (downloadLocksRef.current.has(key)) return;
+    downloadLocksRef.current.add(key);
+    setDownloadingKeys(current => new Set(current).add(key));
     setRosterNotice('');
     try {
-      const response = await fetch(submissionsApi.fileUrl(submissionId, file.storageId), {
-        headers: getAuthHeaders(),
+      const token = await submissionsApi.createFileDownloadToken(submissionId, file.storageId);
+      startSubmissionDownload(token.url, {
+        onError: () => setRosterNotice(SUBMISSION_DOWNLOAD_FAILURE_MESSAGE),
       });
-      if (!response.ok) throw await apiErrorFromResponse(response, '下载失败');
-      syncServerTime(response.headers.get('Date'));
-      downloadBlob(await response.blob(), file.name);
+      setRosterNotice(SUBMISSION_DOWNLOAD_STARTED_MESSAGE);
     } catch (error) {
       if (isAuthExpiredError(error)) return;
       setRosterNotice(errorMessage(error, `下载 ${studentName} 的 ${file.name} 失败，请稍后重试`));
     } finally {
-      setDownloadingKey(null);
+      downloadLocksRef.current.delete(key);
+      setDownloadingKeys(current => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
+  const downloadArchive = async (
+    archive: AssignmentArchive,
+    target: 'page' | 'roster' = 'page',
+  ) => {
+    if (archiveDownloadLocksRef.current.has(archive.id)) return;
+    if (!canDownloadArchive(archive, currentUser?.role || 'teacher', getCurrentTimeMs())) {
+      const message = '归档下载权限已到期或当前不可下载，请刷新页面后联系管理员。';
+      if (target === 'roster') setRosterNotice(message);
+      else setPageNotice(message);
+      return;
+    }
+    archiveDownloadLocksRef.current.add(archive.id);
+    setDownloadingArchiveIds(current => new Set(current).add(archive.id));
+    if (target === 'roster') setRosterNotice('');
+    else setPageNotice('');
+    try {
+      const token = await archivesApi.downloadToken(archive.id);
+      startArchiveDownload(token.url, {
+        onError: () => {
+          if (target === 'roster') setRosterNotice(ARCHIVE_DOWNLOAD_FAILURE_MESSAGE);
+          else setPageNotice(ARCHIVE_DOWNLOAD_FAILURE_MESSAGE);
+        },
+      });
+      if (target === 'roster') setRosterNotice(ARCHIVE_DOWNLOAD_STARTED_MESSAGE);
+      else setPageNotice(ARCHIVE_DOWNLOAD_STARTED_MESSAGE);
+    } catch (error) {
+      if (isAuthExpiredError(error)) return;
+      const message = errorMessage(error, '归档下载失败，请稍后重试');
+      if (target === 'roster') setRosterNotice(message);
+      else setPageNotice(message);
+    } finally {
+      archiveDownloadLocksRef.current.delete(archive.id);
+      setDownloadingArchiveIds(current => {
+        const next = new Set(current);
+        next.delete(archive.id);
+        return next;
+      });
     }
   };
 
   const openExport = (assignment: Assignment) => {
+    if (archiveHidesOriginalAttachments(archiveState.archives[assignment.id])) {
+      setPageNotice('该作业已正式归档，原临时导出入口已关闭；请下载归档 ZIP。');
+      setRosterNotice('该作业已正式归档，原临时导出入口已关闭；请下载归档 ZIP。');
+      return;
+    }
     setPageNotice('');
     setRosterNotice('');
     setExportScope({ type: 'assignment', id: assignment.id, name: assignment.title });
@@ -503,7 +606,7 @@ export function AssignmentsPage() {
           <input
             id="assignment-search"
             type="search"
-            placeholder="搜索作业标题或课程…"
+            placeholder={isAdmin ? '搜索作业标题、课程或创建人…' : '搜索作业标题或课程…'}
             value={search}
             onChange={event => setSearch(event.target.value)}
             className="flat-input py-2 pl-9 pr-3"
@@ -522,6 +625,10 @@ export function AssignmentsPage() {
           ) : filteredAssignments.map(assignment => {
             const submitted = assignment.submittedCount ?? 0;
             const total = assignment.studentCount ?? 0;
+            const trackedArchive = archiveTargetIds.has(assignment.id);
+            const archive = archiveState.archives[assignment.id];
+            const archiveBlocksFiles = archiveHidesOriginalAttachments(archive);
+            const archiveLocksEdit = archiveLocksAssignmentEditing(archive);
             return (
               <article key={assignment.id} className="rounded-lg border border-[#DEE0E3] p-4">
                 <div className="flex items-start justify-between gap-3">
@@ -535,6 +642,12 @@ export function AssignmentsPage() {
                   {assignment.content || '无补充说明'}
                 </p>
                 <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+                  {isAdmin && (
+                    <>
+                      <dt className="text-[#8F959E]">创建人</dt>
+                      <dd className="text-[#646A73]">{getCreatorName(assignment)}</dd>
+                    </>
+                  )}
                   <dt className="text-[#8F959E]">截止</dt>
                   <dd className="text-[#646A73]">{formatDateTime(assignment.deadline)}</dd>
                   <dt className="text-[#8F959E]">限制</dt>
@@ -554,16 +667,20 @@ export function AssignmentsPage() {
                   <button
                     type="button"
                     onClick={() => openExport(assignment)}
+                    disabled={archiveBlocksFiles}
                     className={`${actionButtonClass} border border-[#D0D3D6] text-[#646A73] hover:bg-[#F2F3F5]`}
-                    aria-label={`打开 ${assignment.title} 的异步导出任务`}
+                    aria-label={archiveBlocksFiles ? `${assignment.title} 已归档，临时导出入口已关闭` : `打开 ${assignment.title} 的异步导出任务`}
+                    title={archiveBlocksFiles ? '已正式归档，请下载归档 ZIP' : '可生成附件包或仅状态表'}
                   >
-                    <Download className="h-4 w-4" aria-hidden="true" />异步导出
+                    <Download className="h-4 w-4" aria-hidden="true" />{archiveBlocksFiles ? '导出已关闭' : '异步导出'}
                   </button>
                   <button
                     type="button"
                     onClick={event => openEdit(assignment, event.currentTarget)}
+                    disabled={archiveLocksEdit}
                     className={`${actionButtonClass} border border-[#D0D3D6] text-[#646A73] hover:bg-[#F2F3F5]`}
-                    aria-label={`编辑作业 ${assignment.title}`}
+                    aria-label={archiveLocksEdit ? `${assignment.title} 已进入归档流程，不能编辑` : `编辑作业 ${assignment.title}`}
+                    title={archiveLocksEdit ? '归档开始后已锁定延期、重开和覆盖提交' : '编辑作业'}
                   >
                     <Edit2 className="h-4 w-4" aria-hidden="true" />编辑
                   </button>
@@ -576,6 +693,21 @@ export function AssignmentsPage() {
                     <Trash2 className="h-4 w-4" aria-hidden="true" />删除
                   </button>
                 </div>
+                {trackedArchive && (
+                  <div className="mt-3">
+                    <AssignmentArchivePanel
+                      archive={archive}
+                      role={currentUser?.role || 'teacher'}
+                      nowMs={nowMs}
+                      loading={archiveState.loading}
+                      error={archiveState.errors[assignment.id]}
+                      downloading={!!archive && downloadingArchiveIds.has(archive.id)}
+                      onDownload={item => void downloadArchive(item, 'page')}
+                      onRetryLoad={archiveState.reload}
+                      compact
+                    />
+                  </div>
+                )}
               </article>
             );
           })}
@@ -586,9 +718,12 @@ export function AssignmentsPage() {
           <table className="flat-table w-full table-fixed">
             <thead>
               <tr className="border-b border-[#EFF0F1] bg-[#FAFBFC]">
-                <th scope="col" className="w-[30%] px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">作业 / 课程</th>
-                <th scope="col" className="w-[24%] px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">截止时间</th>
-                <th scope="col" className="w-[12%] px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">状态</th>
+                <th scope="col" className={`${isAdmin ? 'w-[26%]' : 'w-[30%]'} px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]`}>作业 / 课程</th>
+                {isAdmin && (
+                  <th scope="col" className="w-[12%] px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">创建人</th>
+                )}
+                <th scope="col" className={`${isAdmin ? 'w-[20%]' : 'w-[24%]'} px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]`}>截止时间</th>
+                <th scope="col" className="w-[11%] px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">状态</th>
                 <th scope="col" className="w-[16%] px-4 py-3 text-left text-xs font-medium tracking-wide text-[#8F959E]">提交进度</th>
                 <th scope="col" className="px-4 py-3 text-right text-xs font-medium tracking-wide text-[#8F959E]">操作</th>
               </tr>
@@ -596,7 +731,7 @@ export function AssignmentsPage() {
             <tbody>
               {filteredAssignments.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-12 text-center">
+                  <td colSpan={isAdmin ? 6 : 5} className="py-12 text-center">
                     <ClipboardList className="mx-auto mb-2 h-10 w-10 text-[#C9CDD4]" aria-hidden="true" />
                     <p className="text-sm text-[#646A73]">{search ? '没有找到匹配的作业' : '还没有创建作业'}</p>
                   </td>
@@ -604,8 +739,13 @@ export function AssignmentsPage() {
               ) : filteredAssignments.map(assignment => {
                 const submitted = assignment.submittedCount ?? 0;
                 const total = assignment.studentCount ?? 0;
+                const trackedArchive = archiveTargetIds.has(assignment.id);
+                const archive = archiveState.archives[assignment.id];
+                const archiveBlocksFiles = archiveHidesOriginalAttachments(archive);
+                const archiveLocksEdit = archiveLocksAssignmentEditing(archive);
                 return (
-                  <tr key={assignment.id} className="border-b border-[#EFF0F1] transition-colors hover:bg-[#F2F3F5]">
+                  <Fragment key={assignment.id}>
+                  <tr className={`${trackedArchive ? '' : 'border-b border-[#EFF0F1]'} transition-colors hover:bg-[#F7F8FA]`}>
                     <td className="px-4 py-3">
                       <p className="truncate text-sm font-medium text-[#1F2329]" title={assignment.title}>{assignment.title}</p>
                       <p className="mt-0.5 truncate text-xs text-[#646A73]">{getCourseName(assignment.courseId)}</p>
@@ -613,6 +753,11 @@ export function AssignmentsPage() {
                         <p className="mt-1 truncate text-xs text-[#8F959E]" title={assignment.content}>{assignment.content}</p>
                       )}
                     </td>
+                    {isAdmin && (
+                      <td className="truncate px-4 py-3 text-sm text-[#646A73]" title={getCreatorName(assignment)}>
+                        {getCreatorName(assignment)}
+                      </td>
+                    )}
                     <td className="whitespace-nowrap px-4 py-3 text-sm text-[#646A73]">{formatDateTime(assignment.deadline)}</td>
                     <td className="px-4 py-3"><AssignmentStatus deadline={assignment.deadline} nowMs={nowMs} /></td>
                     <td className="px-4 py-3">
@@ -630,17 +775,20 @@ export function AssignmentsPage() {
                         <button
                           type="button"
                           onClick={() => openExport(assignment)}
+                          disabled={archiveBlocksFiles}
                           className={`${actionButtonClass} text-[#646A73] hover:bg-[#F2F3F5] hover:text-[#1F2329]`}
-                          title="打开异步导出任务，可生成附件或仅状态表"
-                          aria-label={`打开 ${assignment.title} 的异步导出任务`}
+                          title={archiveBlocksFiles ? '已正式归档，请下载归档 ZIP' : '打开异步导出任务，可生成附件或仅状态表'}
+                          aria-label={archiveBlocksFiles ? `${assignment.title} 已归档，临时导出入口已关闭` : `打开 ${assignment.title} 的异步导出任务`}
                         >
                           <Download className="h-4 w-4" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
                           onClick={event => openEdit(assignment, event.currentTarget)}
+                          disabled={archiveLocksEdit}
                           className={`${actionButtonClass} text-[#646A73] hover:bg-[#E8F0FF] hover:text-[#3370FF]`}
-                          aria-label={`编辑作业 ${assignment.title}`}
+                          title={archiveLocksEdit ? '归档开始后已锁定延期、重开和覆盖提交' : '编辑作业'}
+                          aria-label={archiveLocksEdit ? `${assignment.title} 已进入归档流程，不能编辑` : `编辑作业 ${assignment.title}`}
                         >
                           <Edit2 className="h-4 w-4" aria-hidden="true" />
                         </button>
@@ -655,6 +803,24 @@ export function AssignmentsPage() {
                       </div>
                     </td>
                   </tr>
+                  {trackedArchive && (
+                    <tr className="border-b border-[#EFF0F1] bg-white">
+                      <td colSpan={isAdmin ? 6 : 5} className="px-4 pb-3 pt-0.5">
+                        <AssignmentArchivePanel
+                          archive={archive}
+                          role={currentUser?.role || 'teacher'}
+                          nowMs={nowMs}
+                          loading={archiveState.loading}
+                          error={archiveState.errors[assignment.id]}
+                          downloading={!!archive && downloadingArchiveIds.has(archive.id)}
+                          onDownload={item => void downloadArchive(item, 'page')}
+                          onRetryLoad={archiveState.reload}
+                          compact
+                        />
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -875,12 +1041,13 @@ export function AssignmentsPage() {
                 <button
                   type="button"
                   onClick={() => selectedAssignment && openExport(selectedAssignment)}
-                  disabled={!selectedAssignment}
+                  disabled={!selectedAssignment || selectedArchiveBlocked}
                   className="flat-btn-primary gap-1.5 px-3"
-                  aria-label="打开当前作业的异步导出任务"
+                  aria-label={selectedArchiveBlocked ? '当前作业已归档，临时导出入口已关闭' : '打开当前作业的异步导出任务'}
+                  title={selectedArchiveBlocked ? '请使用归档 ZIP 下载' : '可生成附件包或仅状态表'}
                 >
                   <Download className="h-4 w-4" aria-hidden="true" />
-                  异步导出
+                  {selectedArchiveBlocked ? '导出已关闭' : '异步导出'}
                 </button>
                 <button
                   type="button"
@@ -893,6 +1060,21 @@ export function AssignmentsPage() {
                   {exportingMissing ? '导出中…' : `导出全班未交名单 (${rosterSummary.missingCount})`}
                 </button>
               </div>
+              {selectedAssignmentId && archiveTargetIds.has(selectedAssignmentId) && (
+                <div className="mt-3">
+                  <AssignmentArchivePanel
+                    archive={selectedArchive}
+                    role={currentUser?.role || 'teacher'}
+                    nowMs={nowMs}
+                    loading={archiveState.loading}
+                    error={archiveState.errors[selectedAssignmentId]}
+                    downloading={!!selectedArchive && downloadingArchiveIds.has(selectedArchive.id)}
+                    onDownload={item => void downloadArchive(item, 'roster')}
+                    onRetryLoad={archiveState.reload}
+                    compact
+                  />
+                </div>
+              )}
             </div>
 
             <div className="border-b border-[#EFF0F1] bg-white p-3 sm:p-4">
@@ -1018,19 +1200,28 @@ export function AssignmentsPage() {
                                 <p className="text-xs text-[#646A73]">提交时间：{formatDateTime(submission.submittedAt)}</p>
                                 {submission.files.map((file, index) => {
                                   const key = `${submission.id}:${file.storageId || file.name}`;
+                                  const isPreparing = downloadingKeys.has(key);
                                   return (
                                     <button
                                       key={`${key}:${index}`}
                                       type="button"
                                       onClick={() => downloadFile(submission.id, file, student.name)}
-                                      disabled={!file.storageId || downloadingKey === key}
+                                      disabled={!file.storageId || isPreparing || selectedArchiveBlocked}
                                       className="flex min-h-10 w-full items-center gap-2 rounded-md border border-[#DEE0E3] bg-white px-3 py-2 text-left text-xs text-[#646A73] hover:border-[#3370FF]/50 hover:text-[#3370FF] disabled:cursor-not-allowed disabled:opacity-60"
-                                      aria-label={file.storageId ? `下载 ${student.name} 的 ${file.name}` : `${file.name} 无法下载`}
+                                      aria-label={selectedArchiveBlocked ? `${file.name} 随作业归档，单附件下载已关闭` : isPreparing ? `正在准备下载 ${file.name}` : file.storageId ? `下载 ${student.name} 的 ${file.name}` : `${file.name} 无法下载`}
                                     >
                                       <FileText className="h-4 w-4 shrink-0 text-[#3370FF]" aria-hidden="true" />
-                                      <span className="min-w-0 flex-1 truncate">{file.name}</span>
-                                      <span className="shrink-0 text-[#8F959E]">{formatFileSize(file.size)}</span>
-                                      <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+                                      <span className="min-w-0 flex-1 truncate">
+                                        {isPreparing ? '正在准备下载…' : file.name}
+                                      </span>
+                                      {isPreparing ? (
+                                        <span className="h-4 w-4 shrink-0 animate-spin rounded-full border border-[#C9CDD4] border-t-[#3370FF]" aria-hidden="true" />
+                                      ) : (
+                                        <>
+                                          <span className="shrink-0 text-[#8F959E]">{formatFileSize(file.size)}</span>
+                                          <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+                                        </>
+                                      )}
                                     </button>
                                   );
                                 })}
@@ -1077,19 +1268,28 @@ export function AssignmentsPage() {
                                   <div className="space-y-1">
                                     {submission.files.map((file, index) => {
                                       const key = `${submission.id}:${file.storageId || file.name}`;
+                                      const isPreparing = downloadingKeys.has(key);
                                       return (
                                         <button
                                           key={`${key}:${index}`}
                                           type="button"
                                           onClick={() => downloadFile(submission.id, file, student.name)}
-                                          disabled={!file.storageId || downloadingKey === key}
+                                          disabled={!file.storageId || isPreparing || selectedArchiveBlocked}
                                           className="inline-flex min-h-10 max-w-full items-center gap-1.5 rounded-md px-1 text-xs text-[#646A73] hover:bg-[#E8F0FF] hover:text-[#3370FF] disabled:cursor-not-allowed disabled:opacity-60"
-                                          aria-label={file.storageId ? `下载 ${student.name} 的 ${file.name}` : `${file.name} 无法下载`}
+                                          aria-label={selectedArchiveBlocked ? `${file.name} 随作业归档，单附件下载已关闭` : isPreparing ? `正在准备下载 ${file.name}` : file.storageId ? `下载 ${student.name} 的 ${file.name}` : `${file.name} 无法下载`}
                                         >
                                           <FileText className="h-3.5 w-3.5 shrink-0 text-[#3370FF]" aria-hidden="true" />
-                                          <span className="truncate underline-offset-2 hover:underline">{file.name}</span>
-                                          <span className="shrink-0 text-[#8F959E]">({formatFileSize(file.size)})</span>
-                                          {file.storageId && <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                                          <span className="truncate underline-offset-2 hover:underline">
+                                            {isPreparing ? '正在准备下载…' : file.name}
+                                          </span>
+                                          {isPreparing ? (
+                                            <span className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border border-[#C9CDD4] border-t-[#3370FF]" aria-hidden="true" />
+                                          ) : (
+                                            <>
+                                              <span className="shrink-0 text-[#8F959E]">({formatFileSize(file.size)})</span>
+                                              {file.storageId && <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                                            </>
+                                          )}
                                         </button>
                                       );
                                     })}
@@ -1157,8 +1357,13 @@ export function AssignmentsPage() {
           >
             <Dialog.Title className="text-lg font-semibold text-[#1F2329]">确认删除作业</Dialog.Title>
             <Dialog.Description className="mt-2 text-sm leading-6 text-[#646A73]">
-              将删除“{selectedDeleteAssignment?.title || '该作业'}”及其全部提交记录，此操作不可撤销。
+              将删除“{selectedDeleteAssignment?.title || '该作业'}”及其教学记录。普通删除不会级联删除正式归档或绕过管理员确认，正式归档需由管理员在“归档管理”中彻底删除。
             </Dialog.Description>
+            {selectedDeleteArchive && selectedDeleteArchive.status !== 'deleted' && (
+              <p className="mt-2 rounded-md border border-[#FFE2C2] bg-[#FFF7ED] px-3 py-2 text-xs leading-5 text-[#B25E09]">
+                该作业存在归档记录（{archiveStatusLabel(selectedDeleteArchive.status)}）。删除作业不会自动清除归档 ZIP、清理审计或下载凭据。
+              </p>
+            )}
             {deleteError && (
               <div role="alert" className="mt-3 rounded-md border border-[#F8C4C2] bg-[#FFF2F1] p-3 text-sm text-[#C92A2A]">{deleteError}</div>
             )}

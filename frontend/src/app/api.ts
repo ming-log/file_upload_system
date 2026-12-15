@@ -6,9 +6,17 @@
 import type {
   AuthUser, User, Class, Student, Course, Assignment, Submission, Role,
   UserWriteInput, StudentWriteInput, StudentLearningResponse, ClassSummaryResponse,
-  AssignmentSummaryResponse, AssignmentRosterResponse,
+  AssignmentSummaryResponse, AssignmentRosterResponse, AssignmentArchiveResponse,
+  AdminArchiveListResponse, ArchiveEligibleResponse, ArchiveStatus,
 } from './types';
 import { syncServerTime } from './datetime';
+import {
+  advanceUploadProgress,
+  quickUploadProgress,
+  phaseUploadProgress,
+  type TransferSample,
+  type UploadProgress,
+} from './components/student/uploadProgress';
 
 const TOKEN_KEY = 'auth_token';
 export const AUTH_EXPIRED_EVENT = 'app:auth-expired';
@@ -402,10 +410,73 @@ export const overviewApi = {
   },
 };
 
+export interface ArchiveListQuery {
+  page?: number;
+  pageSize?: number;
+  q?: string;
+  status?: ArchiveStatus | '';
+}
+
+/** 作业归档查询与下载凭据。路径与后端公开契约保持一致。 */
+export const archivesApi = {
+  assignment: (
+    assignmentId: string,
+    options?: ApiRequestOptions,
+  ) => api.get<AssignmentArchiveResponse>(
+    `/assignments/${encodeURIComponent(assignmentId)}/archive`,
+    options,
+  ),
+  downloadToken: (archiveId: string, options?: ApiRequestOptions) =>
+    api.post<{ url: string; expiresAt: string }>(
+      `/archives/${encodeURIComponent(archiveId)}/download-token`,
+      undefined,
+      options,
+    ),
+};
+
+/** 仅管理员可用的归档管理接口。 */
+export const adminArchivesApi = {
+  list: (query: ArchiveListQuery = {}, options?: ApiRequestOptions) => {
+    const params = new URLSearchParams();
+    params.set('page', String(Math.max(1, query.page || 1)));
+    params.set('pageSize', String(Math.max(1, query.pageSize || 20)));
+    params.set('q', query.q?.trim() || '');
+    params.set('status', query.status || '');
+    return api.get<AdminArchiveListResponse>(
+      `/admin/archives?${params.toString()}`,
+      options,
+    );
+  },
+  retry: (archiveId: string, options?: ApiRequestOptions) =>
+    api.post<unknown>(
+      `/admin/archives/${encodeURIComponent(archiveId)}/retry`,
+      undefined,
+      options,
+    ),
+  remove: (archiveId: string, options?: ApiRequestOptions) =>
+    api.del<unknown>(
+      `/admin/archives/${encodeURIComponent(archiveId)}`,
+      options,
+    ),
+  eligible: (options?: ApiRequestOptions) =>
+    api.get<ArchiveEligibleResponse>('/admin/archives/eligible', options),
+  backfill: (assignmentId: string, options?: ApiRequestOptions) =>
+    api.post<unknown>(
+      `/admin/assignments/${encodeURIComponent(assignmentId)}/archive`,
+      undefined,
+      options,
+    ),
+};
+
 export interface SubmitAssignmentOptions {
-  onProgress?: (percent: number) => void;
+  /** 一次回调携带阶段、字节、速度和剩余时间，避免多个事件互相覆盖。 */
+  onProgress?: (progress: UploadProgress) => void;
   signal?: AbortSignal;
   operationId?: string;
+}
+
+interface ResumableChunkOptions extends ApiRequestOptions {
+  onUploadProgress?: (loadedBytes: number, totalBytes: number) => void;
 }
 
 export interface ResumableFileSpec {
@@ -499,7 +570,9 @@ export const resumableUploadsApi = {
     chunkIndex: number,
     data: Blob,
     sha256: string,
-    options?: ApiRequestOptions,
+    options?: ApiRequestOptions & {
+      onUploadProgress?: (loadedBytes: number, totalBytes: number) => void;
+    },
   ) => putResumableChunk(uploadId, fileId, chunkIndex, data, sha256, options),
   complete: (uploadId: string, comment: string, options?: ApiRequestOptions) =>
     api.post<ResumableCompleteResult>(
@@ -525,6 +598,15 @@ export const submissionsApi = {
   // 下载单个提交文件。storageId 为含 "/" 的分层对象键，必须经查询参数传递（编码后）。
   fileUrl: (submissionId: string, storageId: string) =>
     `${BASE}/submissions/${submissionId}/file?storageId=${encodeURIComponent(storageId)}`,
+  createFileDownloadToken: (
+    submissionId: string,
+    storageId: string,
+    options?: ApiRequestOptions,
+  ) => api.post<{ url: string; expiresAt: string }>(
+    `/submissions/${encodeURIComponent(submissionId)}/file/download-token`,
+    { storageId },
+    options,
+  ),
   // 导出某课程全部提交（ZIP：文件 + 提交状态表）。返回 Blob 以便浏览器下载。
   exportCourse: (courseId: string) => downloadZip(`${BASE}/courses/${courseId}/submissions/export`),
   // 导出某作业全部提交（ZIP：文件 + 提交状态表）。
@@ -551,8 +633,22 @@ function uploadSubmission(
     fd.append('operationId', options.operationId || newOperationId());
 
     let settled = false;
+    let lastCallbackAt = 0;
+    let latestProgress: UploadProgress | null = null;
+    const rateSamples: TransferSample[] = [];
+    const reportProgress = (next: UploadProgress) => {
+      if (!options.onProgress) return;
+      latestProgress = advanceUploadProgress(latestProgress, next);
+      options.onProgress(latestProgress);
+    };
     const cleanup = () => {
       options.signal?.removeEventListener('abort', handleAbort);
+      xhr.upload.onprogress = null;
+      xhr.upload.onload = null;
+      xhr.onload = null;
+      xhr.onerror = null;
+      xhr.ontimeout = null;
+      xhr.onabort = null;
     };
     const finish = (fn: () => void) => {
       if (settled) return;
@@ -561,6 +657,7 @@ function uploadSubmission(
       fn();
     };
     const handleAbort = () => {
+      if (settled) return;
       xhr.abort();
       finish(() => reject(new ApiError(0, '提交已取消', 'REQUEST_ABORTED')));
     };
@@ -570,9 +667,21 @@ function uploadSubmission(
     Object.entries(headers).forEach(([name, value]) => xhr.setRequestHeader(name, value));
 
     xhr.upload.onprogress = event => {
-      if (!event.lengthComputable || !options.onProgress) return;
-      const percent = Math.max(0, Math.min(100, Math.round((event.loaded / event.total) * 100)));
-      options.onProgress(percent);
+      if (!options.onProgress || !event.lengthComputable || event.total <= 0) return;
+      const nowMs = Date.now();
+      // 浏览器可能高频触发 onprogress；限制重绘频率，但每次仍带完整阶段快照。
+      if (nowMs - lastCallbackAt < 80 && event.loaded < event.total) return;
+      lastCallbackAt = nowMs;
+      rateSamples.push({ at: nowMs, sentBytes: event.loaded });
+      reportProgress(quickUploadProgress(event.loaded, event.total, {
+        nowMs,
+        samples: rateSamples,
+      }));
+    };
+    xhr.upload.onload = () => {
+      if (settled || !options.onProgress) return;
+      // 请求体发完不代表服务端已保存，收到本次响应前不得显示 100%。
+      reportProgress(phaseUploadProgress('committing', fdTotalBytes(fd)));
     };
     xhr.onerror = () => finish(() => reject(
       new ApiError(0, '网络连接中断，请重试或在重新登录后核对提交回执', 'NETWORK_ERROR'),
@@ -580,6 +689,7 @@ function uploadSubmission(
     xhr.ontimeout = () => finish(() => reject(
       new ApiError(0, '上传超时，请重试或核对提交回执', 'NETWORK_ERROR'),
     ));
+    xhr.onabort = () => finish(() => reject(new ApiError(0, '提交已取消', 'REQUEST_ABORTED')));
     xhr.onload = () => {
       const data = parseJson(xhr.responseText);
       if (xhr.status >= 200 && xhr.status < 300) {
@@ -593,6 +703,10 @@ function uploadSubmission(
           return;
         }
         syncServerTime(xhr.getResponseHeader('Date'));
+        reportProgress(phaseUploadProgress(
+          'succeeded',
+          Number(data.totalSize) || fdTotalBytes(fd),
+        ));
         finish(() => resolve(data as Submission));
         return;
       }
@@ -609,37 +723,100 @@ function uploadSubmission(
   });
 }
 
-async function putResumableChunk(
+function fdTotalBytes(formData: FormData): number {
+  let total = 0;
+  formData.forEach(value => {
+    if (typeof value !== 'string') total += value.size;
+  });
+  return total;
+}
+
+function putResumableChunk(
   uploadId: string,
   fileId: string,
   chunkIndex: number,
   data: Blob,
   sha256: string,
-  options: ApiRequestOptions = {},
+  options: ResumableChunkOptions = {},
 ): Promise<ResumableChunkResult> {
-  const headers = getAuthHeaders();
-  headers['Content-Type'] = 'application/octet-stream';
-  headers['X-Chunk-SHA256'] = sha256;
-  let res: Response;
-  try {
-    res = await fetch(
-      `${BASE}/submissions/resumable/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(fileId)}/chunks/${chunkIndex}`,
-      { method: 'PUT', headers, body: data, signal: options.signal },
-    );
-  } catch (error) {
-    if (options.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
-      throw new ApiError(0, '上传已暂停', 'REQUEST_ABORTED');
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new ApiError(0, '上传已暂停', 'REQUEST_ABORTED'));
+      return;
     }
-    throw new ApiError(0, '网络连接中断，已保存的分片不会丢失', 'NETWORK_ERROR');
-  }
-  const text = await res.text();
-  const parsed = parseJson(text);
-  if (!res.ok) throw apiErrorFromData(res.status, parsed, '分片上传失败', text);
-  if (!parsed) {
-    throw new ApiError(res.status, '服务器返回了无法识别的分片结果', 'INVALID_RESPONSE', text);
-  }
-  syncServerTime(res.headers.get('Date'));
-  return parsed as ResumableChunkResult;
+
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    const cleanup = () => {
+      options.signal?.removeEventListener('abort', handleAbort);
+      xhr.upload.onprogress = null;
+      xhr.upload.onload = null;
+      xhr.onload = null;
+      xhr.onerror = null;
+      xhr.ontimeout = null;
+      xhr.onabort = null;
+    };
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+    const handleAbort = () => {
+      if (settled) return;
+      xhr.abort();
+      finish(() => reject(new ApiError(0, '上传已暂停', 'REQUEST_ABORTED')));
+    };
+
+    xhr.open(
+      'PUT',
+      `${BASE}/submissions/resumable/${encodeURIComponent(uploadId)}/files/${encodeURIComponent(fileId)}/chunks/${chunkIndex}`,
+    );
+    const headers = getAuthHeaders();
+    headers['Content-Type'] = 'application/octet-stream';
+    headers['X-Chunk-SHA256'] = sha256;
+    Object.entries(headers).forEach(([name, value]) => xhr.setRequestHeader(name, value));
+
+    xhr.upload.onprogress = event => {
+      if (settled || !event.lengthComputable) return;
+      const total = event.total > 0 ? event.total : data.size;
+      options.onUploadProgress?.(Math.min(total, Math.max(0, event.loaded)), total);
+    };
+    xhr.upload.onload = () => {
+      if (settled) return;
+      // 最后一片已经发出，但服务端尚未返回累计确认值。
+      options.onUploadProgress?.(data.size, data.size);
+    };
+    xhr.onerror = () => finish(() => reject(
+      new ApiError(0, '网络连接中断，已保存的分片不会丢失', 'NETWORK_ERROR'),
+    ));
+    xhr.ontimeout = () => finish(() => reject(
+      new ApiError(0, '分片上传超时，已保存的分片不会丢失', 'NETWORK_ERROR'),
+    ));
+    xhr.onabort = () => finish(() => reject(new ApiError(0, '上传已暂停', 'REQUEST_ABORTED')));
+    xhr.onload = () => {
+      const text = xhr.responseText || '';
+      const parsed = parseJson(text);
+      if (xhr.status < 200 || xhr.status >= 300) {
+        finish(() => reject(apiErrorFromData(xhr.status, parsed, '分片上传失败', text)));
+        return;
+      }
+      if (!parsed) {
+        finish(() => reject(new ApiError(
+          xhr.status,
+          '服务器返回了无法识别的分片结果',
+          'INVALID_RESPONSE',
+          text,
+        )));
+        return;
+      }
+      syncServerTime(xhr.getResponseHeader('Date'));
+      finish(() => resolve(parsed as ResumableChunkResult));
+    };
+
+    options.signal?.addEventListener('abort', handleAbort, { once: true });
+    xhr.send(data);
+  });
 }
 
 // 通用：带鉴权头请求一个会返回文件流的端点，解析文件名并返回 Blob。

@@ -29,10 +29,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.orm import Session
 
 from app.models import Submission
@@ -53,7 +52,7 @@ __all__ = [
     "run_inventory",
 ]
 
-_IGNORED_DIRS = {".staging", ".maintenance", "resumable"}
+_IGNORED_DIRS = {".archive-staging", ".staging", ".maintenance", "resumable"}
 _SYSTEM_BASENAME_RE = re.compile(r"^[0-9a-f]{32}-.+$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -179,54 +178,199 @@ class StorageInventory:
 
 @dataclass
 class ReferenceCollection:
-    """Attachment references read from all submissions."""
+    """Submission and published archive references read without modifying data."""
 
     references: dict[str, dict[str, Any]] = field(default_factory=dict)
+    required_storage_ids: set[str] = field(default_factory=set)
+    archive_storage_ids: set[str] = field(default_factory=set)
+    archived_original_storage_ids: set[str] = field(default_factory=set)
+    archived_assignment_ids: set[str] = field(default_factory=set)
     reference_count: int = 0
+    archive_reference_count: int = 0
     malformed_submission_ids: list[str] = field(default_factory=list)
+    malformed_archive_ids: list[str] = field(default_factory=list)
 
     @property
     def storage_ids(self) -> set[str]:
+        """All known keys, including archive packages and archived originals.
+
+        Archived originals may already be gone, but keeping them in this set means a
+        generic orphan sweep can never race the archive owner's explicit per-file
+        cleanup and delete a still-present original.
+        """
+
         return set(self.references)
 
     @property
     def safe_to_delete(self) -> bool:
-        # A malformed file list means we cannot prove that an object is unused.
-        return not self.malformed_submission_ids
+        # A malformed file/archive list means we cannot prove an object is unused.
+        return not self.malformed_submission_ids and not self.malformed_archive_ids
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "referenceCount": self.reference_count,
+            "archiveReferenceCount": self.archive_reference_count,
             "uniqueStorageIdCount": len(self.references),
+            "requiredStorageIdCount": len(self.required_storage_ids),
+            "archivedOriginalCount": len(self.archived_original_storage_ids),
+            "archivedAssignmentCount": len(self.archived_assignment_ids),
             "malformedSubmissionCount": len(self.malformed_submission_ids),
+            "malformedArchiveCount": len(self.malformed_archive_ids),
             "safeToDelete": self.safe_to_delete,
         }
 
 
-def collect_references(session: Session, *, page_size: int = 500) -> ReferenceCollection:
-    """Read submission file references without modifying the business database.
+def _finalize_reference_requirements(result: ReferenceCollection) -> None:
+    result.required_storage_ids.clear()
+    for storage_id, state in result.references.items():
+        assignment_ids = set(state.get("assignmentIds", set()))
+        archived_original = (
+            storage_id not in result.archive_storage_ids
+            and bool(assignment_ids)
+            and assignment_ids.issubset(result.archived_assignment_ids)
+        )
+        if archived_original:
+            result.archived_original_storage_ids.add(storage_id)
+            state["archivedOriginal"] = True
+        else:
+            state["archivedOriginal"] = False
+        if storage_id in result.archive_storage_ids or not archived_original:
+            result.required_storage_ids.add(storage_id)
 
-    Rows are streamed in conservative partitions.  Any malformed ``files`` value
-    makes deletion fail closed for the whole inventory run.
+
+def _collect_archive_references(
+    session: Session,
+    result: ReferenceCollection,
+) -> None:
+    """Merge published archive object references when the extension table exists.
+
+    The archive implementation is an optional explicit migration for older
+    databases.  Inventory therefore uses a read-only SQL fallback instead of
+    importing the archive model or assuming that the table already exists.
+    """
+
+    bind = session.get_bind()
+    try:
+        inspector = inspect(bind)
+        if not inspector.has_table("assignment_archives"):
+            _finalize_reference_requirements(result)
+            return
+        columns = {
+            str(column["name"])
+            for column in inspector.get_columns("assignment_archives")
+        }
+    except Exception:
+        # A schema-introspection failure makes generic deletion unsafe.
+        result.malformed_archive_ids.append("<schema-unavailable>")
+        _finalize_reference_requirements(result)
+        return
+
+    wanted = (
+        "id",
+        "assignment_id",
+        "storage_id",
+        "status",
+        "archived_at",
+        "deleted_at",
+        "cleanup_status",
+        "filename",
+        "sha256",
+        "archive_size",
+    )
+    selected = [name for name in wanted if name in columns]
+    if not {"assignment_id", "storage_id", "archived_at"}.issubset(columns):
+        result.malformed_archive_ids.append("<schema-incomplete>")
+        _finalize_reference_requirements(result)
+        return
+    try:
+        rows = session.execute(
+            text(f"SELECT {', '.join(selected)} FROM assignment_archives")
+        ).mappings().all()
+    except Exception:
+        result.malformed_archive_ids.append("<query-failed>")
+        _finalize_reference_requirements(result)
+        return
+
+    for raw in rows:
+        archive_id = str(raw.get("id") or "<unknown>")
+        assignment_id = str(raw.get("assignment_id") or "")
+        archived_at = raw.get("archived_at")
+        if archived_at is not None and assignment_id:
+            result.archived_assignment_ids.add(assignment_id)
+        storage_value = raw.get("storage_id")
+        if not storage_value:
+            continue
+        storage_id = str(storage_value)
+        if not is_safe_storage_id(storage_id):
+            result.malformed_archive_ids.append(archive_id)
+            continue
+        status = str(raw.get("status") or "")
+        deleted = raw.get("deleted_at") is not None or status == "deleted"
+        # Do not reserve a package once the administrator has completed hard
+        # deletion.  ``deleting`` remains referenced until metadata is finalized.
+        if archived_at is None or deleted:
+            continue
+        state = result.references.setdefault(
+            storage_id,
+            {
+                "storageId": storage_id,
+                "names": set(),
+                "declaredBytes": set(),
+                "declaredSha256": set(),
+                "submissionIds": set(),
+                "archiveIds": set(),
+                "assignmentIds": set(),
+                "kind": "archive",
+            },
+        )
+        state["kind"] = "archive"
+        state["archiveIds"].add(archive_id)
+        state["assignmentIds"].add(assignment_id)
+        filename = raw.get("filename")
+        if filename:
+            state["names"].add(str(filename))
+        archive_size = raw.get("archive_size")
+        if isinstance(archive_size, int) and archive_size >= 0:
+            state["declaredBytes"].add(archive_size)
+        digest = raw.get("sha256")
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            state["declaredSha256"].add(digest.lower())
+        result.archive_storage_ids.add(storage_id)
+        result.archive_reference_count += 1
+
+    _finalize_reference_requirements(result)
+    # A submission key and an archive key should never collide; if they do, the
+    # archive package remains required and the key is not considered cleaned.
+
+
+def collect_references(session: Session, *, page_size: int = 500) -> ReferenceCollection:
+    """Read submission and archive references without modifying business data.
+
+    Rows are streamed in conservative partitions.  Any malformed ``files`` or
+    archive row makes generic deletion fail closed for the whole inventory run.
     """
 
     result = ReferenceCollection()
-    stmt = select(Submission.id, Submission.files).execution_options(yield_per=page_size)
-    for submission_id, files in session.execute(stmt):
+    stmt = select(Submission.id, Submission.assignment_id, Submission.files).execution_options(
+        yield_per=page_size
+    )
+    for submission_id, assignment_id, files in session.execute(stmt):
+        submission_key = str(submission_id)
+        assignment_key = str(assignment_id)
         if not isinstance(files, list):
-            result.malformed_submission_ids.append(str(submission_id))
+            result.malformed_submission_ids.append(submission_key)
             continue
         for raw in files:
             if not isinstance(raw, Mapping):
-                result.malformed_submission_ids.append(str(submission_id))
+                result.malformed_submission_ids.append(submission_key)
                 continue
             raw_id = raw.get("storageId")
             if not raw_id:
-                result.malformed_submission_ids.append(str(submission_id))
+                result.malformed_submission_ids.append(submission_key)
                 continue
             storage_id = str(raw_id)
             if not is_safe_storage_id(storage_id):
-                result.malformed_submission_ids.append(str(submission_id))
+                result.malformed_submission_ids.append(submission_key)
                 continue
             result.reference_count += 1
             state = result.references.setdefault(
@@ -237,8 +381,12 @@ def collect_references(session: Session, *, page_size: int = 500) -> ReferenceCo
                     "declaredBytes": set(),
                     "declaredSha256": set(),
                     "submissionIds": set(),
+                    "archiveIds": set(),
+                    "assignmentIds": set(),
+                    "kind": "attachment",
                 },
             )
+            state["assignmentIds"].add(assignment_key)
             name = raw.get("name")
             if name:
                 state["names"].add(str(name))
@@ -248,7 +396,9 @@ def collect_references(session: Session, *, page_size: int = 500) -> ReferenceCo
             digest = raw.get("sha256")
             if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
                 state["declaredSha256"].add(digest.lower())
-            state["submissionIds"].add(str(submission_id))
+            state["submissionIds"].add(submission_key)
+
+    _collect_archive_references(session, result)
     return result
 
 
@@ -895,6 +1045,8 @@ class MaintenanceRunReport:
     object_count: int = 0
     ignored_count: int = 0
     referenced_count: int = 0
+    archive_reference_count: int = 0
+    archived_original_count: int = 0
     orphan_count: int = 0
     eligible_count: int = 0
     protected_count: int = 0
@@ -904,6 +1056,7 @@ class MaintenanceRunReport:
     referenced_kept: int = 0
     retrying: int = 0
     dead_letter: int = 0
+    download_tokens_purged: int = 0
     candidates: list[dict[str, Any]] = field(default_factory=list)
     missing_references: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -917,6 +1070,8 @@ class MaintenanceRunReport:
             "objectCount": self.object_count,
             "ignoredCount": self.ignored_count,
             "referencedCount": self.referenced_count,
+            "archiveReferenceCount": self.archive_reference_count,
+            "archivedOriginalCount": self.archived_original_count,
             "orphanCount": self.orphan_count,
             "eligibleCount": self.eligible_count,
             "protectedCount": self.protected_count,
@@ -926,6 +1081,7 @@ class MaintenanceRunReport:
             "referencedKept": self.referenced_kept,
             "retrying": self.retrying,
             "deadLetter": self.dead_letter,
+            "downloadTokensPurged": self.download_tokens_purged,
             "candidates": self.candidates,
             "missingReferences": self.missing_references,
             "warnings": self.warnings,
@@ -955,11 +1111,6 @@ def _run_jobs(
 
     inventory = collect_storage_inventory(storage, now=now)
     active_leases = queue.active_leased_ids(now=now)
-    try:
-        from app.services.transfer_service import _referenced_storage_ids
-    except Exception:
-        _referenced_storage_ids = None
-
     for job in jobs:
         record = inventory.objects.get(job.storage_id)
         if record is None:
@@ -987,13 +1138,11 @@ def _run_jobs(
             retrying += 1
             continue
 
-        # Reference status is re-read immediately before the destructive call.
+        # Submission and published-archive references are re-read immediately
+        # before the destructive call.  An archive package is therefore never
+        # eligible even if a generic job was queued by an older process.
         try:
-            if _referenced_storage_ids is None:
-                raise RuntimeError("reference-query-unavailable")
-            referenced = _referenced_storage_ids(
-                SimpleNamespace(session=session), [job.storage_id]
-            )
+            referenced = collect_references(session).references
         except Exception as exc:
             remaining = queue.retry(
                 job.id,
@@ -1080,13 +1229,17 @@ def run_inventory(
         object_count=len(inventory.objects),
         ignored_count=inventory.ignored_count,
         referenced_count=len(references.storage_ids),
+        archive_reference_count=len(references.archive_storage_ids),
+        archived_original_count=len(references.archived_original_storage_ids),
     )
     report.warnings.extend(inventory.errors)
     if references.malformed_submission_ids:
         report.warnings.append("存在无法解析的提交附件元数据，禁止执行删除")
+    if references.malformed_archive_ids:
+        report.warnings.append("存在无法解析的归档对象元数据，禁止执行删除")
 
     referenced_objects = set(references.storage_ids) & set(inventory.objects)
-    missing = sorted(references.storage_ids - set(inventory.objects))
+    missing = sorted(references.required_storage_ids - set(inventory.objects))
     report.missing_reference_count = len(missing)
     report.missing_references = [{"storageId": item} for item in missing[: max(1, limit)]]
     if missing:
@@ -1143,6 +1296,16 @@ def run_inventory(
     report.retrying = retrying
     report.dead_letter = dead
     report.task_summary = task_queue.summary()
+    try:
+        from app.services.submission_download_service import (
+            cleanup_expired_download_tokens,
+        )
+
+        report.download_tokens_purged = cleanup_expired_download_tokens(repository)
+    except Exception as exc:
+        report.warnings.append(
+            f"过期附件下载凭据清理失败：{type(exc).__name__}"
+        )
     return report
 
 
@@ -1196,6 +1359,16 @@ def run_pending_tasks(
     report.retrying = retrying
     report.dead_letter = dead
     report.task_summary = task_queue.summary()
+    try:
+        from app.services.submission_download_service import (
+            cleanup_expired_download_tokens,
+        )
+
+        report.download_tokens_purged = cleanup_expired_download_tokens(repository)
+    except Exception as exc:
+        report.warnings.append(
+            f"过期附件下载凭据清理失败：{type(exc).__name__}"
+        )
     return report
 
 

@@ -96,6 +96,12 @@ STORAGE_DIR=/data/uploaded_files
 
 可选 PostgreSQL 连接串必须使用 `postgresql+psycopg://`。模板同时透传上传、断点续传、导出、维护、数据库连接池、SMTP 和 MinIO 参数；以 `.env.prod.example` 和 [扩展部署参数表](docs/extensions/deployment.md#2-实际配置参数) 为准。
 
+作业自动归档的扫描、清理和提醒开关默认均为 `false`。先执行显式迁移，再仅开启
+`ASSIGNMENT_ARCHIVE_ENABLED=true` 做灰度打包；确认容量、回读校验和对象备份后再开启
+`ASSIGNMENT_ARCHIVE_CLEANUP_ENABLED=true`。首次启用时间会持久化，早于该时刻已截止的
+历史作业不会自动入队。详细接口、T+144h/T+168h 边界、管理员删除和独立 worker 命令见
+[assignment-archive-core.md](docs/assignment-archive-core.md)。
+
 ### 4.2 可选多实例
 
 在 `.env.prod` 中另外设置：

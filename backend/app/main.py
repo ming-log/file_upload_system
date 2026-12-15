@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,9 +33,29 @@ def _cors_origins() -> list[str]:
     return [o.strip() for o in raw.split(",") if o.strip()]
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Start/stop the optional archive scheduler with the web process lifecycle."""
+
+    # Import lazily so app creation remains cheap and importing models/routes does
+    # not start any database, storage, SMTP or worker activity.
+    from app.archive_worker import start_inline_worker, stop_inline_worker
+
+    start_inline_worker()
+    try:
+        yield
+    finally:
+        stop_inline_worker()
+
+
 def create_app() -> FastAPI:
     """应用工厂：构造并返回配置好的 FastAPI 实例。"""
-    app = FastAPI(title=API_TITLE, description=API_DESCRIPTION, version=__version__)
+    app = FastAPI(
+        title=API_TITLE,
+        description=API_DESCRIPTION,
+        version=__version__,
+        lifespan=_lifespan,
+    )
 
     # CORS：允许前端（Vite dev server）跨域访问。
     app.add_middleware(

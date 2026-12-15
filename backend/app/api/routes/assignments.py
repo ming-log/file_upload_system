@@ -10,7 +10,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.access import require_manage_assignment, require_manage_course
@@ -26,6 +26,7 @@ from app.api.serializers import serialize_assignment
 from app.core.errors import ErrorCode
 from app.core.validators import validate_deadline, validate_required
 from app.repository import Repository
+from app.services.assignment_lock import assignment_write_lock
 
 __all__ = ["router"]
 
@@ -165,14 +166,23 @@ def update_assignment(
     # 历史作业只编辑文字/限制时允许保留原截止时间；只有实际变更才要求未来。
     if deadline != assignment.deadline:
         deadline = _normalize_and_validate_deadline(deadline, now)
-    with repository.transaction():
-        assignment.title = body.title.strip()
-        assignment.content = body.content
-        assignment.course_id = body.courseId
-        assignment.allowed_extensions = allowed_types
-        assignment.max_file_size_mb = body.maxFileSizeMB
-        assignment.deadline = deadline
-    return serialize_assignment(assignment)
+    with assignment_write_lock(repository, assignment_id) as locked:
+        if repository.archive_exists_for_assignment(assignment_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "ASSIGNMENT_ARCHIVE_LOCKED",
+                    "message": "作业已进入归档流程，不能再延期或修改",
+                    "details": {},
+                },
+            )
+        locked.title = body.title.strip()
+        locked.content = body.content
+        locked.course_id = body.courseId
+        locked.allowed_extensions = allowed_types
+        locked.max_file_size_mb = body.maxFileSizeMB
+        locked.deadline = deadline
+    return serialize_assignment(locked)
 
 
 @router.delete("/{assignment_id}", summary="删除作业")
@@ -182,6 +192,15 @@ def delete_assignment(
     repository: Repository = Depends(get_repository),
 ) -> dict[str, str]:
     require_manage_assignment(repository, current, assignment_id)
-    with repository.transaction():
+    with assignment_write_lock(repository, assignment_id):
+        if repository.archive_exists_for_assignment(assignment_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "ARCHIVE_DELETE_REQUIRED",
+                    "message": "作业存在归档记录，必须先由管理员完成归档删除",
+                    "details": {},
+                },
+            )
         repository.delete_assignment(assignment_id)
     return {"status": "ok"}

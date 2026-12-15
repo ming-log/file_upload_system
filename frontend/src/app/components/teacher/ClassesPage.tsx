@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  AlertCircle, BookCopy, ChevronRight, Edit2, GraduationCap, Plus, Trash2, Upload, Users, X,
+  AlertCircle, ChevronRight, Edit2, GraduationCap, Plus, Trash2, Upload, User, Users, X,
 } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { motion } from 'motion/react';
@@ -26,7 +26,8 @@ export function ClassesPage() {
     currentUser, classSummaries,
     addClass, updateClass, deleteClass, navigate,
   } = useApp();
-  const myClasses = currentUser?.role === 'admin'
+  const isAdmin = currentUser?.role === 'admin';
+  const myClasses = isAdmin
     ? classSummaries
     : classSummaries.filter(clazz => clazz.teacherId === currentUser?.id);
 
@@ -44,7 +45,8 @@ export function ClassesPage() {
   const gradeOptions = Array.from(new Set(myClasses.map(clazz => clazz.grade))).sort();
   const filtered = myClasses.filter(clazz => {
     const query = search.trim().toLowerCase();
-    const text = `${clazz.school} ${clazz.grade} ${clazz.major}`.toLowerCase();
+    const creator = isAdmin ? (clazz.teacherName || '') : '';
+    const text = `${clazz.school} ${clazz.grade} ${clazz.major} ${creator}`.toLowerCase();
     return (!query || text.includes(query)) && (!gradeFilter || clazz.grade === gradeFilter);
   });
 
@@ -165,7 +167,7 @@ export function ClassesPage() {
               type="search"
               value={search}
               onChange={event => setSearch(event.target.value)}
-              placeholder="搜索学校、年级或专业..."
+              placeholder={isAdmin ? '搜索学校、年级、专业或创建人...' : '搜索学校、年级或专业...'}
               className="flat-input"
             />
           </div>
@@ -241,9 +243,15 @@ export function ClassesPage() {
                   </div>
                   <h2 className="text-base font-semibold text-[#1F2329]">{clazz.grade} {clazz.major}</h2>
                   <p className="mb-3 mt-1 break-words text-sm text-[#646A73]">{clazz.school}</p>
-                  <div className="flex flex-wrap gap-4 text-sm text-[#646A73]">
+                  <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-sm text-[#646A73]">
                     <span className="flex items-center gap-1"><Users className="h-3.5 w-3.5" />{clazz.studentCount} 名学生</span>
                     <span>{clazz.courseCount} 门课程</span>
+                    {isAdmin && (
+                      <span className="flex items-center gap-1 text-[#8F959E]">
+                        <User className="h-3.5 w-3.5" aria-hidden="true" />
+                        {clazz.teacherName || '未知'}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="grid grid-cols-2 divide-x divide-[#EFF0F1] border-t border-[#EFF0F1]">
@@ -355,7 +363,7 @@ export function ClassesPage() {
               ) : '目标班级已不存在，请刷新列表。'}
             </Dialog.Description>
             <div className="mb-4 rounded-md border border-[#FFE2C2] bg-[#FFF7ED] px-3 py-2 text-sm text-[#B25E09]">
-              以上数量来自服务端班级摘要。如只是结束本学期教学，建议先导出学生、作业和提交记录，再执行删除。
+              以上数量来自服务端班级摘要。如只是结束本学期教学，建议先导出学生、作业和提交记录，再执行删除。正式作业归档不会随班级删除级联清除，需由管理员在“归档管理”中单独确认彻底删除。
             </div>
             {deleteError && <div role="alert" className="mb-4 rounded-md border border-[#F8C4C2] bg-[#FFF2F1] px-3 py-2 text-sm text-[#C92A2A]">{deleteError}</div>}
             <div className="flex gap-3">

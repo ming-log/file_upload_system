@@ -45,6 +45,13 @@ from app.db import (
 # reference ``users``.  This makes the direct module entry point deterministic in
 # a fresh process for both SQLite and PostgreSQL.
 from app import models as _models  # noqa: E402,F401
+from app.models import (
+    ArchiveCleanupItem,
+    ArchiveDownloadToken,
+    ArchiveWorkerState,
+    AssignmentArchive,
+    SubmissionDownloadToken,
+)
 from app.db_constraints import (
     StaffAccountKey,
     StudentSchoolKey,
@@ -63,6 +70,19 @@ __all__ = [
 
 _CORE_TABLES = ("users", "classes", "courses", "assignments", "submissions")
 _INDEX_TABLES = ("users", "classes", "courses", "assignments", "submissions")
+_EXTENSION_TABLES = (
+    SubmissionDownloadToken.__table__,
+    AssignmentArchive.__table__,
+    ArchiveCleanupItem.__table__,
+    ArchiveDownloadToken.__table__,
+    ArchiveWorkerState.__table__,
+)
+_EXTENSION_INDEX_TABLES = tuple(table.name for table in _EXTENSION_TABLES)
+_ARCHIVE_COPY_TABLES = (
+    AssignmentArchive.__tablename__,
+    ArchiveCleanupItem.__tablename__,
+    ArchiveWorkerState.__tablename__,
+)
 
 
 class MigrationError(RuntimeError):
@@ -153,12 +173,21 @@ def _derive_identity_keys(
     return staff_keys, student_keys
 
 
+def _schema_index_count() -> int:
+    return sum(
+        len(Base.metadata.tables[table_name].indexes)
+        for table_name in (*_INDEX_TABLES, *_EXTENSION_INDEX_TABLES)
+    )
+
+
 def _create_extension_schema(connection: Connection) -> int:
     StaffAccountKey.__table__.create(bind=connection, checkfirst=True)
     StudentSchoolKey.__table__.create(bind=connection, checkfirst=True)
+    for table in _EXTENSION_TABLES:
+        table.create(bind=connection, checkfirst=True)
 
     index_count = 0
-    for table_name in _INDEX_TABLES:
+    for table_name in (*_INDEX_TABLES, *_EXTENSION_INDEX_TABLES):
         table = Base.metadata.tables[table_name]
         for index in sorted(table.indexes, key=lambda item: item.name or ""):
             index.create(bind=connection, checkfirst=True)
@@ -200,9 +229,7 @@ def _upgrade_postgres(engine: Engine) -> UpgradeReport:
         if not tables:
             Base.metadata.create_all(bind=connection, checkfirst=True)
             staff_keys, student_keys = [], []
-            index_count = sum(
-                len(Base.metadata.tables[name].indexes) for name in _INDEX_TABLES
-            )
+            index_count = _schema_index_count()
         else:
             missing = set(_CORE_TABLES) - tables
             if missing:
@@ -252,7 +279,7 @@ def _upgrade_sqlite(engine: Engine) -> UpgradeReport:
         return UpgradeReport(
             0,
             0,
-            sum(len(Base.metadata.tables[name].indexes) for name in _INDEX_TABLES),
+            _schema_index_count(),
         )
 
     with engine.connect() as connection:
@@ -332,7 +359,11 @@ def _upgrade_sqlite(engine: Engine) -> UpgradeReport:
         if migrated_user_count != source_user_count:
             raise MigrationError("SQLite users 表重建前后行数不一致")
 
-        for table in (StaffAccountKey.__table__, StudentSchoolKey.__table__):
+        for table in (
+            StaffAccountKey.__table__,
+            StudentSchoolKey.__table__,
+            *_EXTENSION_TABLES,
+        ):
             ddl = str(CreateTable(table).compile(dialect=engine.dialect))
             cursor.execute(ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", 1))
         cursor.execute("DELETE FROM staff_account_keys")
@@ -364,6 +395,17 @@ def _upgrade_sqlite(engine: Engine) -> UpgradeReport:
                 cursor.execute(
                     f"CREATE INDEX IF NOT EXISTS {_quote_sqlite(index_name)} "
                     f"ON {_quote_sqlite(table_name)} ({column_names})"
+                )
+                index_count += 1
+        for table in _EXTENSION_TABLES:
+            for index in sorted(table.indexes, key=lambda item: item.name or ""):
+                index_name = index.name or ""
+                column_names = ", ".join(
+                    _quote_sqlite(column.name) for column in index.columns
+                )
+                cursor.execute(
+                    f"CREATE INDEX IF NOT EXISTS {_quote_sqlite(index_name)} "
+                    f"ON {_quote_sqlite(table.name)} ({column_names})"
                 )
                 index_count += 1
         violated = cursor.execute("PRAGMA foreign_key_check").fetchall()
@@ -440,6 +482,14 @@ def _source_preflight(engine: Engine) -> tuple[dict[str, list[dict[str, Any]]], 
             rows = [dict(row._mapping) for row in connection.execute(select(table)).all()]
             snapshot[table_name] = rows
             counts[table_name] = len(rows)
+        for table_name in _ARCHIVE_COPY_TABLES:
+            if table_name not in tables:
+                snapshot[table_name] = []
+                continue
+            table = Table(table_name, source_meta, autoload_with=connection)
+            snapshot[table_name] = [
+                dict(row._mapping) for row in connection.execute(select(table)).all()
+            ]
     return snapshot, counts
 
 
@@ -509,6 +559,24 @@ def _populate_target_keys(connection: Connection) -> tuple[int, int]:
     return len(staff_keys), len(student_keys)
 
 
+def _insert_archive_snapshot(
+    connection: Connection, snapshot: Mapping[str, list[dict[str, Any]]]
+) -> None:
+    """Copy durable archive state; ephemeral download credentials are excluded."""
+
+    for table_name in _ARCHIVE_COPY_TABLES:
+        table = Base.metadata.tables[table_name]
+        rows = [_target_payload(table, row) for row in snapshot.get(table_name, [])]
+        if not rows:
+            continue
+        if table_name == ArchiveWorkerState.__tablename__:
+            for row in rows:
+                # An offline copy must never inherit a live builder lease.
+                row["builder_owner"] = None
+                row["builder_lease_expires_at"] = None
+        connection.execute(table.insert(), rows)
+
+
 def _count_table(connection: Connection, table_name: str) -> int:
     table = Base.metadata.tables[table_name]
     return int(connection.scalar(select(func.count()).select_from(table)) or 0)
@@ -517,6 +585,7 @@ def _count_table(connection: Connection, table_name: str) -> int:
 def _validate_copy(
     connection: Connection,
     source_counts: Mapping[str, int],
+    source_archive_counts: Mapping[str, int],
     expected_staff_keys: int,
     expected_student_keys: int,
 ) -> tuple[dict[str, int], int, int]:
@@ -528,6 +597,12 @@ def _validate_copy(
         raise MigrationError(
             f"源/目标行数不一致：source={dict(source_counts)}, target={target_counts}"
         )
+    target_archive_counts = {
+        table_name: _count_table(connection, table_name)
+        for table_name in _ARCHIVE_COPY_TABLES
+    }
+    if target_archive_counts != dict(source_archive_counts):
+        raise MigrationError("作业归档扩展表源/目标行数不一致")
 
     users = Base.metadata.tables["users"]
     classes = Base.metadata.tables["classes"]
@@ -607,6 +682,7 @@ def copy_sqlite_to_postgres(source_database_url: str, target_database_url: str) 
                     raise MigrationError("目标 PostgreSQL 非空，拒绝覆盖")
                 Base.metadata.create_all(bind=connection, checkfirst=True)
                 _insert_core_snapshot(connection, snapshot)
+                _insert_archive_snapshot(connection, snapshot)
                 actual_staff, actual_student = _populate_target_keys(connection)
                 expected_staff, expected_student = len(staff_keys), len(student_keys)
                 if (actual_staff, actual_student) != (expected_staff, expected_student):
@@ -614,6 +690,10 @@ def copy_sqlite_to_postgres(source_database_url: str, target_database_url: str) 
                 target_counts, staff_count, student_count = _validate_copy(
                     connection,
                     source_counts,
+                    {
+                        table_name: len(snapshot.get(table_name, []))
+                        for table_name in _ARCHIVE_COPY_TABLES
+                    },
                     expected_staff,
                     expected_student,
                 )

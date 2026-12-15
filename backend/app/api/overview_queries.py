@@ -13,7 +13,7 @@ from typing import Literal
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.models import Assignment, Class, Course, Submission, User
 
@@ -49,6 +49,7 @@ class ClassSummaryData:
     course_count: int
     assignment_count: int
     submission_count: int
+    teacher_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class AssignmentSummaryData:
     class_id: str
     student_count: int
     submitted_count: int
+    teacher_name: str = ""
 
     @property
     def missing_count(self) -> int:
@@ -173,22 +175,30 @@ def _class_summary_query(teacher_id: str | None):
         .group_by(Course.class_id)
         .subquery("content_counts")
     )
+    teacher_user = aliased(User, name="class_teacher")
     stmt = select(
         Class,
         func.coalesce(student_counts.c.student_count, 0).label("student_count"),
         func.coalesce(course_counts.c.course_count, 0).label("course_count"),
         func.coalesce(content_counts.c.assignment_count, 0).label("assignment_count"),
         func.coalesce(content_counts.c.submission_count, 0).label("submission_count"),
+        func.coalesce(
+            func.nullif(teacher_user.name, ""),
+            teacher_user.account,
+            "",
+        ).label("teacher_name"),
     ).outerjoin(
         student_counts, student_counts.c.class_id == Class.id
     ).outerjoin(
         course_counts, course_counts.c.class_id == Class.id
     ).outerjoin(
         content_counts, content_counts.c.class_id == Class.id
+    ).outerjoin(
+        teacher_user, teacher_user.id == Class.teacher_id
     )
     if teacher_id is not None:
         stmt = stmt.where(Class.teacher_id == teacher_id)
-    return stmt.order_by(Class.created_at, Class.id)
+    return stmt.order_by(Class.created_at.desc(), Class.id.desc())
 
 
 def load_class_summaries(
@@ -213,8 +223,16 @@ def load_class_summaries(
             course_count=int(course_total or 0),
             assignment_count=int(assignment_total or 0),
             submission_count=int(submission_total or 0),
+            teacher_name=str(teacher_name or ""),
         )
-        for clazz, student_total, course_total, assignment_total, submission_total
+        for (
+            clazz,
+            student_total,
+            course_total,
+            assignment_total,
+            submission_total,
+            teacher_name,
+        )
         in session.execute(stmt).all()
     ]
 
@@ -242,6 +260,8 @@ def load_class_summary_json(
         ordered.c.logo,
         "teacherId",
         ordered.c.teacher_id,
+        "teacherName",
+        ordered.c.teacher_name,
         "createdAt",
         func.strftime("%Y-%m-%d %H:%M:%S", ordered.c.created_at),
         "studentCount",
@@ -320,6 +340,7 @@ def _assignment_summary_query(teacher_id: str | None):
         .group_by(Submission.assignment_id)
         .subquery("submission_counts")
     )
+    teacher_user = aliased(User, name="course_teacher")
     stmt = (
         select(
             Assignment.id.label("assignment_id"),
@@ -334,9 +355,15 @@ def _assignment_summary_query(teacher_id: str | None):
             Course.class_id.label("class_id"),
             func.coalesce(course_students.c.student_count, 0).label("student_count"),
             func.coalesce(submission_counts.c.submitted_count, 0).label("submitted_count"),
+            func.coalesce(
+                func.nullif(teacher_user.name, ""),
+                teacher_user.account,
+                "",
+            ).label("teacher_name"),
         )
         .join(Course, Assignment.course_id == Course.id)
         .join(Class, Course.class_id == Class.id)
+        .outerjoin(teacher_user, teacher_user.id == Course.teacher_id)
         .outerjoin(course_students, course_students.c.course_id == Course.id)
         .outerjoin(
             submission_counts,
@@ -348,7 +375,7 @@ def _assignment_summary_query(teacher_id: str | None):
             Course.teacher_id == teacher_id,
             Class.teacher_id == teacher_id,
         )
-    stmt = stmt.order_by(Assignment.created_at, Assignment.id)
+    stmt = stmt.order_by(Assignment.created_at.desc(), Assignment.id.desc())
     return stmt
 
 
@@ -380,6 +407,7 @@ def load_assignment_summaries(
             class_id=class_id,
             student_count=int(student_total or 0),
             submitted_count=int(submitted_total or 0),
+            teacher_name=str(teacher_name or ""),
         )
         for (
             assignment_id,
@@ -394,6 +422,7 @@ def load_assignment_summaries(
             class_id,
             student_total,
             submitted_total,
+            teacher_name,
         )
         in session.execute(stmt).all()
     ]
@@ -435,6 +464,8 @@ def load_assignment_summary_json(
         func.strftime("%Y-%m-%d %H:%M:%S", ordered.c.created_at),
         "courseName",
         ordered.c.course_name,
+        "teacherName",
+        ordered.c.teacher_name,
         "classId",
         ordered.c.class_id,
         "studentCount",
