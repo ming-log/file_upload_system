@@ -230,8 +230,8 @@ export function LoginPage() {
       <div className="relative hidden overflow-hidden border-r border-[#EFF0F1] bg-[#F5F6F7] lg:flex">
         <div className="relative z-10 flex w-full flex-col justify-between p-10 xl:p-12">
           <div className="inline-flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center overflow-hidden rounded-lg border border-[#DEE0E3] bg-white">
-              <img src="/logo-128.webp" alt="" className="h-full w-full object-contain" />
+            <div className="flex h-12 w-12 items-center justify-center shrink-0">
+              <img src="/logo-128.webp?v=minglog" alt="" className="h-full w-full object-contain" />
             </div>
             <div>
               <p className="text-lg font-semibold text-[#1F2329]">作业提交系统</p>
@@ -255,8 +255,8 @@ export function LoginPage() {
         <div className="relative z-10 w-full max-w-[400px]">
           <div className="mb-4 flex justify-center lg:hidden">
             <div className="flex items-center gap-3">
-              <div className="h-11 w-11 overflow-hidden rounded-lg border border-[#DEE0E3] bg-white">
-                <img src="/logo-128.webp" alt="" className="h-full w-full object-contain" />
+              <div className="h-11 w-11 shrink-0">
+                <img src="/logo-128.webp?v=minglog" alt="" className="h-full w-full object-contain" />
               </div>
               <div>
                 <p className="text-lg font-semibold text-[#1F2329]">作业提交系统</p>

@@ -62,8 +62,8 @@ export function Layout({ children }: { children: ReactNode }) {
     <div className="flex h-full flex-col bg-[#F5F6F7]">
       <div className="px-5 pb-4 pt-5">
         <div className="flex items-center gap-3">
-          <div className="h-10 w-10 flex-shrink-0 overflow-hidden rounded-lg border border-[#DEE0E3] bg-white">
-            <img src="/logo-128.webp" alt="" className="h-full w-full object-contain" />
+          <div className="h-10 w-10 shrink-0">
+            <img src="/logo-128.webp?v=minglog" alt="" className="h-full w-full object-contain" />
           </div>
           <div className="min-w-0">
             <p className="truncate text-sm font-semibold leading-tight text-[#1F2329]">作业提交系统</p>
@@ -214,7 +214,7 @@ export function Layout({ children }: { children: ReactNode }) {
             <Menu className="h-5 w-5" aria-hidden="true" />
           </button>
           <div className="flex min-w-0 items-center gap-2">
-            <img src="/logo-128.webp" alt="" className="h-7 w-7 object-contain" />
+            <img src="/logo-128.webp?v=minglog" alt="" className="h-7 w-7 object-contain" />
             <span className="truncate text-sm font-semibold text-[#1F2329]">作业提交系统</span>
           </div>
         </header>

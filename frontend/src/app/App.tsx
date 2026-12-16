@@ -28,8 +28,8 @@ function homePath(role: string): string {
 function BrandMark({ compact = false }: { compact?: boolean }) {
   return (
     <div className="flex items-center justify-center gap-3" aria-label="作业提交系统">
-      <div className={`${compact ? 'h-10 w-10' : 'h-14 w-14'} overflow-hidden rounded-lg border border-[#DEE0E3] bg-white`}>
-        <img src="/logo-128.webp" alt="" className="h-full w-full object-contain" />
+      <div className={`${compact ? 'h-10 w-10' : 'h-14 w-14'} shrink-0`}>
+        <img src="/logo-128.webp?v=minglog" alt="" className="h-full w-full object-contain" />
       </div>
       <div className="text-left">
         <p className="text-lg font-semibold text-[#1F2329]">作业提交系统</p>
