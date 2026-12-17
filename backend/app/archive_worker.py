@@ -67,6 +67,7 @@ __all__ = [
     "ArchiveWorkerService",
     "build_archive_filename",
     "format_file_size",
+    "notify_inline_worker",
     "run_worker_loop",
     "start_inline_worker",
     "stop_inline_worker",
@@ -2420,6 +2421,7 @@ class ArchiveWorkerScheduler:
         self.service = service
         self.poll_seconds = max(1.0, float(poll_seconds))
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> "ArchiveWorkerScheduler":
@@ -2436,10 +2438,17 @@ class ArchiveWorkerScheduler:
                 )
         while not self._stop.is_set():
             self.service.tick(now=self.service.now_provider())
-            self._stop.wait(self.poll_seconds)
+            if self._wake.wait(self.poll_seconds):
+                self._wake.clear()
+
+    def wake(self) -> None:
+        """Wake an idle scheduler so a new admin request is not poll-delayed."""
+
+        self._wake.set()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread.is_alive():
             self._thread.join(timeout=max(2.0, self.poll_seconds + 1.0))
 
@@ -2489,6 +2498,19 @@ def stop_inline_worker() -> None:
         _inline_scheduler = None
     if scheduler is not None:
         scheduler.stop()
+
+
+def notify_inline_worker() -> None:
+    """Nudge this process's inline scheduler after an admin state change.
+
+    Multi-process deployments still retain the normal database polling
+    fallback.  When the request reaches a process that owns an inline worker,
+    the delete workflow no longer waits for the next ``poll_seconds`` tick.
+    """
+
+    scheduler = _inline_scheduler
+    if scheduler is not None and scheduler._thread.is_alive():
+        scheduler.wake()
 
 
 def run_worker_loop(

@@ -19,9 +19,10 @@
 | `cleanup_status` | `pending / running / completed / failed`，管理页另显示 `cleanup_done` |
 | `deleted_at` / `deleted_by` | 管理员彻底删除后的墓碑审计 |
 
-管理员彻底删除后保留同一行并设为 `status=deleted`，不物理删除快照或审计字段；该行
-继续占用作业唯一键，因此截止扫描不会重新归档。失败构建的 `archived_at` 为空，管理员
-删除失败归档时只删候选对象，**绝不删除原件**。
+管理员彻底删除后，只要作业仍然存在，就保留同一行并设为 `status=deleted`，不物理
+删除快照或审计字段；该行继续占用作业唯一键，因此截止扫描不会重新归档。若教师随后
+普通删除该作业，这条墓碑记录会随作业一起清理，否则作业外键将永远阻止删除。失败
+构建的 `archived_at` 为空，管理员删除失败归档时只删候选对象，**绝不删除原件**。
 
 扩展明细：
 
@@ -89,6 +90,8 @@ verify_stored_archive(storage, storage_id, sha256) -> bool
    与错误，重启后继续。
 6. `status=deleting` 由 A 领取。先等待已开始的下载流租约结束；ready 归档再次校验
    正式 ZIP 后才逐项删除专属原件，最后删候选/正式 ZIP，写 `deleted` 墓碑。
+   管理员确认删除时，内联 worker 会立即被唤醒，不再额外等待一个完整轮询周期；
+   独立 worker 或多实例部署仍由数据库轮询兜底。
 
 ## 4. 开关与运行
 

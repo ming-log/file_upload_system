@@ -400,20 +400,26 @@ def delete_archive(
             # DELETE is idempotent after the irreversible workflow starts.  A
             # second administrator must not overwrite the original operator,
             # deletion start time, retry deadline or worker audit fields.
-            return serialize_archive(repository, archive, current, now=now)
-        if archive.status != "ready" or archive.archived_at is None:
-            raise _conflict(
-                "ARCHIVE_NOT_READY_FOR_DELETE",
-                "只有已正式发布且状态为 ready 的归档可以发起彻底删除",
-            )
-        archive.status = "deleting"
-        archive.cleanup_status = "pending"
-        archive.deleted_by = current.user_id
-        archive.deletion_next_attempt_at = stored_now
-        archive.deletion_error = None
-        archive.updated_at = stored_now
-        # ``deleted_at`` is set by the background deletion worker only after
-        # the object and residual originals are confirmed gone.
+            should_notify_worker = archive.status == "deleting"
+        else:
+            if archive.status != "ready" or archive.archived_at is None:
+                raise _conflict(
+                    "ARCHIVE_NOT_READY_FOR_DELETE",
+                    "只有已正式发布且状态为 ready 的归档可以发起彻底删除",
+                )
+            archive.status = "deleting"
+            archive.cleanup_status = "pending"
+            archive.deleted_by = current.user_id
+            archive.deletion_next_attempt_at = stored_now
+            archive.deletion_error = None
+            archive.updated_at = stored_now
+            should_notify_worker = True
+            # ``deleted_at`` is set by the background deletion worker only
+            # after the object and residual originals are confirmed gone.
+    if should_notify_worker:
+        from app.archive_worker import notify_inline_worker
+
+        notify_inline_worker()
     admin = CurrentUser(role="admin", account="", user_id=current.user_id)
     return serialize_archive(repository, archive, admin, now=now)
 

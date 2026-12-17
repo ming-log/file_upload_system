@@ -123,7 +123,7 @@ def delete_course(
 ) -> dict[str, str]:
     require_manage_course(repository, current, course_id)
     with repository.transaction():
-        if repository.archive_exists_for_course(course_id):
+        if repository.active_archive_exists_for_course(course_id):
             raise HTTPException(
                 status_code=409,
                 detail={

@@ -354,11 +354,45 @@ class Repository:
             is not None
         )
 
+    def active_archive_exists_for_assignment(self, assignment_id: str) -> bool:
+        """Return whether this assignment still has an archive awaiting removal.
+
+        A ``deleted`` row is a retention tombstone, not an archive that can be
+        downloaded or still owns storage objects.  It must keep blocking edits
+        and re-archiving, but it must not make ordinary assignment deletion
+        impossible forever.
+        """
+
+        return (
+            self._session.scalar(
+                select(AssignmentArchive.id)
+                .where(
+                    AssignmentArchive.assignment_id == assignment_id,
+                    AssignmentArchive.status != "deleted",
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
     def archive_exists_for_course(self, course_id: str) -> bool:
         return (
             self._session.scalar(
                 select(AssignmentArchive.id)
                 .where(AssignmentArchive.course_id == course_id)
+                .limit(1)
+            )
+            is not None
+        )
+
+    def active_archive_exists_for_course(self, course_id: str) -> bool:
+        return (
+            self._session.scalar(
+                select(AssignmentArchive.id)
+                .where(
+                    AssignmentArchive.course_id == course_id,
+                    AssignmentArchive.status != "deleted",
+                )
                 .limit(1)
             )
             is not None
@@ -371,6 +405,21 @@ class Repository:
                 .join(Assignment, Assignment.id == AssignmentArchive.assignment_id)
                 .join(Course, Course.id == Assignment.course_id)
                 .where(Course.class_id == class_id)
+                .limit(1)
+            )
+            is not None
+        )
+
+    def active_archive_exists_for_class(self, class_id: str) -> bool:
+        return (
+            self._session.scalar(
+                select(AssignmentArchive.id)
+                .join(Assignment, Assignment.id == AssignmentArchive.assignment_id)
+                .join(Course, Course.id == Assignment.course_id)
+                .where(
+                    Course.class_id == class_id,
+                    AssignmentArchive.status != "deleted",
+                )
                 .limit(1)
             )
             is not None
@@ -909,6 +958,14 @@ class Repository:
         assignment = self._session.get(Assignment, assignment_id)
         if assignment is None:
             return
+        archive = self.get_archive_by_assignment(assignment_id)
+        if archive is not None and archive.status == "deleted":
+            # The retained tombstone still carries the audit snapshot, but its
+            # FK must be removed before the assignment itself can be deleted.
+            # A non-deleted archive is intentionally left in place so the FK
+            # remains a second line of defence for direct repository callers.
+            self._session.delete(archive)
+            self._session.flush()
         for sub in list(assignment.submissions):
             self._session.delete(sub)
         self._session.delete(assignment)

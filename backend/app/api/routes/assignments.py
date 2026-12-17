@@ -193,7 +193,7 @@ def delete_assignment(
 ) -> dict[str, str]:
     require_manage_assignment(repository, current, assignment_id)
     with assignment_write_lock(repository, assignment_id):
-        if repository.archive_exists_for_assignment(assignment_id):
+        if repository.active_archive_exists_for_assignment(assignment_id):
             raise HTTPException(
                 status_code=409,
                 detail={

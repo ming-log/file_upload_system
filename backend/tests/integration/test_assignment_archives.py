@@ -17,7 +17,12 @@ from app.api.deps import get_repository, get_storage_service, now_provider
 from app.api.routes.export_jobs import get_transfer_limits
 from app.db import Base, create_db_engine, create_session_factory
 from app.main import create_app
-from app.models import ArchiveDownloadToken, AssignmentArchive, Submission
+from app.models import (
+    ArchiveCleanupItem,
+    ArchiveDownloadToken,
+    AssignmentArchive,
+    Submission,
+)
 from app.repository import Repository
 from app.services.auth_service import AuthService
 from app.services.export_job_service import ExportJobService
@@ -489,6 +494,33 @@ def test_admin_retry_delete_and_historical_queue(
     assert duplicate.status_code == 409
 
 
+def test_admin_delete_wakes_inline_worker_after_commit(
+    client: TestClient,
+    repo: Repository,
+    world: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import archive_worker
+
+    ready = _ready_archive(repo, world, assignment_id=world["future_assignment"])
+    notified: list[bool] = []
+    monkeypatch.setattr(
+        archive_worker,
+        "notify_inline_worker",
+        lambda: notified.append(True),
+    )
+
+    removed = client.delete(
+        f"/admin/archives/{ready.id}",
+        headers=_headers(repo, "archive-admin"),
+    )
+    assert removed.status_code == 200, removed.text
+    assert notified == [True]
+    with repo.session.no_autoflush:
+        row = repo.get_archive(ready.id)
+        assert row is not None and row.status == "deleting"
+
+
 def test_delete_rejects_nonpublished_or_nonready_archives(
     client: TestClient,
     repo: Repository,
@@ -748,6 +780,72 @@ def test_submission_finalization_and_assignment_mutations_are_locked(
     )
     assert class_delete.status_code == 409
     assert repo.get_archive(locked.id) is not None
+
+
+def test_deleted_archive_tombstone_does_not_block_later_assignment_delete(
+    client: TestClient,
+    repo: Repository,
+    world: dict[str, str],
+) -> None:
+    tombstone = _ready_archive(repo, world)
+    with repo.transaction():
+        tombstone.status = "deleted"
+        tombstone.deleted_by = world["admin"]
+        tombstone.deleted_at = CN_NOW
+        repo.session.add(
+            ArchiveCleanupItem(
+                id="c" * 32,
+                archive_id=tombstone.id,
+                storage_id="archive-original",
+                filename="正式作业.pdf",
+                expected_size=23,
+                sha256="b" * 64,
+                status="completed",
+                created_at=CN_NOW,
+                updated_at=CN_NOW,
+                completed_at=CN_NOW,
+            )
+        )
+
+    teacher_headers = _headers(repo, "archive-teacher")
+    removed = client.delete(
+        f"/assignments/{world['assignment']}", headers=teacher_headers
+    )
+    assert removed.status_code == 200, removed.text
+    assert removed.json() == {"status": "ok"}
+
+    with repo.session.no_autoflush:
+        assert repo.get_assignment(world["assignment"]) is None
+        assert repo.get_archive(tombstone.id) is None
+        assert repo.session.get(ArchiveCleanupItem, "c" * 32) is None
+        assert (
+            repo.session.query(Submission)
+            .filter(Submission.assignment_id == world["assignment"])
+            .count()
+            == 0
+        )
+
+
+def test_deleted_archive_tombstones_do_not_block_course_cascade_delete(
+    client: TestClient,
+    repo: Repository,
+    world: dict[str, str],
+) -> None:
+    for assignment_id in (world["assignment"], world["future_assignment"]):
+        tombstone = _ready_archive(repo, world, assignment_id=assignment_id)
+        with repo.transaction():
+            tombstone.status = "deleted"
+            tombstone.deleted_by = world["admin"]
+            tombstone.deleted_at = CN_NOW
+
+    teacher_headers = _headers(repo, "archive-teacher")
+    removed = client.delete(
+        f"/courses/{world['course']}", headers=teacher_headers
+    )
+    assert removed.status_code == 200, removed.text
+    assert repo.get_course(world["course"]) is None
+    with repo.session.no_autoflush:
+        assert repo.session.query(AssignmentArchive).count() == 0
 
 
 def test_existing_export_artifact_is_revoked_before_link_issue(

@@ -128,7 +128,7 @@ def _validate_class_payload(body: ClassPayload) -> None:
 
 def _student_has_archive(repository: Repository, student_id: str) -> bool:
     return any(
-        repository.archive_exists_for_assignment(submission.assignment_id)
+        repository.active_archive_exists_for_assignment(submission.assignment_id)
         for submission in repository.list_submissions(student_id=student_id)
     )
 
@@ -233,7 +233,7 @@ def delete_class(
 ) -> dict[str, str]:
     require_manage_class(repository, current, class_id)
     with repository.transaction():
-        if repository.archive_exists_for_class(class_id):
+        if repository.active_archive_exists_for_class(class_id):
             raise _archive_delete_required("班级存在作业归档，不能级联删除作业与归档")
         repository.delete_class(class_id)
     return {"status": "ok"}
